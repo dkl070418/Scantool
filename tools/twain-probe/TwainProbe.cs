@@ -80,7 +80,7 @@ namespace TwainProbe
             public IntPtr Allocate, Free, Lock, Unlock;
         }
 
-        [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
         delegate short DsmFn(IntPtr origin, IntPtr dest, uint dg, ushort dat, ushort msg, IntPtr data);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -143,7 +143,7 @@ namespace TwainProbe
         // 显式装载 DSM 并解析入口：拿到真实路径与函数地址，避免 .NET 按名字猜错 DLL
         static bool LoadDsm()
         {
-            string[] cands = { @"C:\Windows\twain_32.dll", @"C:\Windows\SysWOW64\twain_32.dll", "twain_32.dll" };
+            string[] cands = { @"C:\Windows\SysWOW64\TWAINDSM.dll", @"C:\Windows\twain_32.dll", "twain_32.dll" };
             foreach (var c in cands)
             {
                 dsmModule = LoadLibrary(c);
@@ -242,9 +242,17 @@ namespace TwainProbe
                 }
                 finally { Marshal.FreeHGlobal(epBuf); }
 
+                // 把 app 身份结构的内存打出来，确认真的按 pack(2) 写进去了（偏移：44/46/48 是协议号，50 是 SupportedGroups，122 是 ProductName）
+                Log("appPtr 内存：Id=" + Marshal.ReadInt32(appPtr, 0) +
+                    " ProtoMajor=" + Marshal.ReadInt16(appPtr, 46) +
+                    " ProtoMinor=" + Marshal.ReadInt16(appPtr, 48) +
+                    " Groups=0x" + Marshal.ReadInt32(appPtr, 50).ToString("X"));
+                var pn = new byte[34];
+                Marshal.Copy(new IntPtr(appPtr.ToInt64() + 122), pn, 0, 34);
+                Log("  ProductName@122=[" + UnStr(pn) + "]");
+
                 short rc = Dsm(DG_CONTROL, DAT_PARENT, MSG_OPENDSM, hwnd, false);
-                Log("MSG_OPENDSM rc=" + rc);
-                if (rc != TWRC_SUCCESS) { DumpStatus(); return 1; }
+                Log("MSG_OPENDSM rc=" + rc);                if (rc != TWRC_SUCCESS) { DumpStatus(); return 1; }
                 dsmOpen = true;
 
                 if (doList && !ListAndOpen()) { DumpStatus(); return 1; }

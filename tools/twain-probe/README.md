@@ -22,6 +22,9 @@ tools\twain-probe\TwainProbe.exe --all   <输出目录>
 | 显式 LoadLibrary + GetProcAddress 找 DSM_Entry | ✅ 通过（`C:\Windows\twain_32.dll`，版本 **1.7.1.3**） |
 | `DAT_ENTRYPOINT` 登记 | ⛔ rc=1（正常：1.7 DSM 没有这个 2.x 接口） |
 | `MSG_OPENDSM` | ⛔ **进程 ACCESS_VIOLATION（0xC0000005）** ← 卡在这里 |
+| 试过 `C:\Windows\SysWOW64\TWAINDSM.dll`（TWAIN **2.5.1.0**，比 1.7 现代） | ⛔ 同样：DAT_ENTRYPOINT rc=1、OPENDSM 崩 |
+| 已验证 app 身份结构内存正确 | ✅ Id=0 / Proto=2.4 / Groups=0x3 / ProductName@122 正确 |
+| 试过 stdcall 与 cdecl 两种调用约定、protocol 1.0 与 2.4 | ⛔ 行为一致 |
 | 列数据源 / 能力枚举 / CUSTOMDSDATA / 扫描 | 未执行（被上一步挡住） |
 
 ## 已经确认的事实（这些不受上面那个崩溃影响）
@@ -41,5 +44,8 @@ tools\twain-probe\TwainProbe.exe --all   <输出目录>
 2. 若 DSM 这条路继续崩，退路是：**用 WIA**（本机 fi-7460 没装 WIA 驱动，需另装）或
    **保留扫描引擎依赖 ScandAll 的 API**（那就必须装 ScandAll）。
 3. 也可以引入成熟的 TWAIN 封装（Ntwain / TwainDotNet）作为对照实验，确认是"我的调用错"还是"这份 DSM 坏"。
+4. **怀疑点**：本机 `C:\Windows\twain_32\` 下装了多个厂商的 DS（`Fjicube`、`rowe`、`Uniscan FM1000`、`wiatwain.ds`），
+   DSM 在 OPENDSM 阶段枚举/加载它们时可能踩到坏 DS（`rowe\ROWE_ScanSeries.ds` 有 700 KB）。
+   下一步可以临时把非 Fjicube 的 DS 目录改名排除，再试一次 —— 这一条最省事，先试它。
 
 > 崩溃时的现象：控制台最后打印 `DAT_ENTRYPOINT MSG_SET rc=1`，随后 `exit=-1073741819`（0xC0000005）。
