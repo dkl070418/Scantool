@@ -125,6 +125,43 @@ namespace ScandTool
             t.Start();
         }
 
+        // ---- 单实例：把已在运行的窗口弹到前面 ----
+        static Mutex instanceMutex;
+
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool att);
+
+        static void ActivateRunningInstance()
+        {
+            IntPtr target = IntPtr.Zero;
+            EnumWindows((h, l) =>
+            {
+                var sb = new StringBuilder(512);
+                GetWindowText(h, sb, 512);
+                if (sb.ToString().StartsWith("扫描控制台")) { target = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            if (target == IntPtr.Zero) { Log.W("[main] 没找到已运行的窗口"); return; }
+
+            if (IsIconic(target)) ShowWindow(target, 9);      // SW_RESTORE
+            ShowWindow(target, 5);                            // SW_SHOW
+            // 抢前台：AttachThreadInput 到当前前台线程，否则 SetForegroundWindow 常被系统忽略
+            IntPtr fg = GetForegroundWindow();
+            uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, IntPtr.Zero);
+            uint me = GetCurrentThreadId();
+            bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+            SetForegroundWindow(target);
+            BringWindowToTop(target);
+            if (attached) AttachThreadInput(me, fgThread, false);
+            Log.W("[main] 已把已运行的窗口抬到前台");
+        }
+
         [STAThread]
         static void Main()
         {
@@ -152,6 +189,17 @@ namespace ScandTool
                 SetCurrentDirectory(AppDir);
                 var argv = Environment.GetCommandLineArgs();
                 if (argv.Length > 1 && argv[1] == "--selftest") { SelfTest.Run(argv.Length > 2 ? argv[2] : "scan"); return; }
+
+                // 单实例：GUI 只允许开一个；已经有实例就把它的窗口弹到最前面，本进程退出
+                bool firstInstance;
+                instanceMutex = new Mutex(true, @"Local\ScandTool_SingleInstance_v1", out firstInstance);
+                if (!firstInstance)
+                {
+                    Log.W("[main] 已有实例在运行，尝试把它的窗口弹出来");
+                    ActivateRunningInstance();
+                    return;
+                }
+
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm());
@@ -450,6 +498,7 @@ namespace ScandTool
             else if (low == "space") k = "Space";
             else if (low == "enter" || low == "return") k = "Return";
             else if (low == "break") k = "Pause";
+            else if (low == "screenlock" || low == "screen_lock" || low == "sleep") k = "Sleep";   // 老板键默认用 ScreenLock
             else if (k.Length == 1 && k[0] >= '0' && k[0] <= '9') k = "D" + k;
             else if (k.Length == 1 && char.IsLetter(k[0])) k = k.ToUpperInvariant();
             Keys parsed;
@@ -583,27 +632,27 @@ namespace ScandTool
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
         Button btnScanner;
         Label lblScanner;
-        Button btnScan, btnOpen, btnBrowse, btnDriver, btnClean, btnSnap;
+        Button btnScan, btnOpen, btnBrowse, btnDriver, btnClean;
         Button btnWeak, btnMid, btnStrong, btnSoft, btnAuto;
         Panel pnlAdv;
         Label lblStatus;
         Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
         Label lblDrop, lblSmooth, lblSmoothHint;
         Label lblHoleFill, lblHoleMode;
-        Label lblSnap, lblSnapHint;
+        Label lblSnap;
         ComboBox cboSnap;
-        Button btnLoadSnap, btnLoadFile;
+        Button btnLoadSnap, btnLoadFile, btnSaveSnap;
+        CheckBox chkHkArm;
         bool loadingSnapshot;                  // 载入快照期间抑制各控件的即时保存
         Label lblPadMm, lblPadHint, lblBlankMm;
         HashSet<int> capSupport;            // 本机驱动报告的能力集；null = 未知（不做灰显）
         string capProbeSource = "";
         readonly List<string> capGated = new List<string>();
         ToolTip tipHint = new ToolTip();
-        TextBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable;
-        Button btnHkToggle, btnHkApply;
-        Label lblHkState;
+        TextBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide;
+        Button btnHkApply;
         bool hkArmed;
-        const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005;
+        const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005, HK_HIDE = 0x9006;
         TextBox txtLog;
         bool busy;
         bool loading = true;
@@ -617,7 +666,7 @@ namespace ScandTool
         const int DefaultStartPage = 100;
         const int CollapsedWidth = 620;
         const int ExpandedWidth = 1020;
-        const int ClientHeight = 820;
+        const int ClientHeight = 880;
         const int LeftPanelRight = 620;
 
         public MainForm()
@@ -836,27 +885,45 @@ namespace ScandTool
             pBlank.Controls.Add(new Label { Text = "mm", Left = 146, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
             pnlAdv.Controls.Add(pBlank);
 
-            var p5 = new GroupBox { Text = "维护", Width = 360, Height = 110, Margin = new Padding(0, 0, 0, 8) };
-            btnClean = new Button { Text = "清理 ScandAll 进程", Left = 12, Top = 22, Width = 210, Height = 30 };
+            var p5 = new GroupBox { Text = "维护", Width = 360, Height = 92, Margin = new Padding(0, 0, 0, 8) };
+            btnClean = new Button { Text = "清理 ScandAll 进程", Left = 12, Top = 22, Width = 166, Height = 30 };
             btnClean.Click += (s, e) => { CleanupProcesses(true); };
             p5.Controls.Add(btnClean);
-            var btnDeep = new Button { Text = "深度复位", Left = 12, Top = 52, Width = 101, Height = 28 };
+            var btnDeep = new Button { Text = "深度复位", Left = 186, Top = 22, Width = 166, Height = 30 };
             btnDeep.Name = "btnDeep";
             btnDeep.Click += (s, e) => { if (MessageBox.Show("深度复位会结束驱动宿主进程并重建接口，正在扫描时会中断。继续？", "扫描工具", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) DeepReset(); };
             p5.Controls.Add(btnDeep);
-            btnSnap = new Button { Text = "能力快照", Left = 121, Top = 52, Width = 101, Height = 28 };
-            btnSnap.Click += (s, e) => SaveSnapshotInteractive();
-            p5.Controls.Add(btnSnap);
-            p5.Controls.Add(new Label { Text = "驱动出问题时才用「深度复位」", Left = 12, Top = 90, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
+            p5.Controls.Add(new Label { Text = "驱动出问题时才用「深度复位」", Left = 12, Top = 62, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
             pnlAdv.Controls.Add(p5);
 
-            // ---------- 热键（右下角：状态 + 全局键位设置） ----------
-            var p6 = new GroupBox { Text = "热键", Width = 360, Height = 196, Margin = new Padding(0, 0, 0, 8) };
-            lblHkState = new Label { Text = "全局热键：未启用", Left = 14, Top = 24, AutoSize = true };
-            p6.Controls.Add(lblHkState);
-            btnHkToggle = new Button { Text = "启用", Left = 222, Top = 20, Width = 96, Height = 26 };
-            btnHkToggle.Click += (s, e) => ApplyArm(!hkArmed);
-            p6.Controls.Add(btnHkToggle);
+            // ---------- 预设配置（能力快照的保存 / 载入） ----------
+            var pSnap = new GroupBox { Text = "预设配置", Width = 360, Height = 96, Margin = new Padding(0, 0, 0, 8) };
+            lblSnap = new Label { Text = "载入设置", Left = 14, Top = 26, AutoSize = true };
+            pSnap.Controls.Add(lblSnap);
+            cboSnap = new ComboBox { Left = 82, Top = 22, Width = 184, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboSnap.SelectedIndexChanged += (s, e) => { if (!loading && cboSnap.SelectedIndex > 0) LoadNamedSnapshot(cboSnap.SelectedItem.ToString()); };
+            pSnap.Controls.Add(cboSnap);
+            btnLoadFile = new Button { Text = "…", Left = 272, Top = 21, Width = 34, Height = 26 };
+            btnLoadFile.Click += (s, e) => LoadSnapshotFromFile();
+            pSnap.Controls.Add(btnLoadFile);
+            tipHint.SetToolTip(btnLoadFile, "从其它位置载入能力快照文件（.xml）");
+            btnLoadSnap = new Button { Text = "载入", Left = 12, Top = 58, Width = 168, Height = 30 };
+            btnLoadSnap.Click += (s, e) =>
+            {
+                if (cboSnap.SelectedIndex <= 0) { AddLog("先在「载入设置」下拉里选一个快照。"); return; }
+                LoadNamedSnapshot(cboSnap.SelectedItem.ToString());
+            };
+            pSnap.Controls.Add(btnLoadSnap);
+            btnSaveSnap = new Button { Text = "保存预设", Left = 188, Top = 58, Width = 168, Height = 30 };
+            btnSaveSnap.Click += (s, e) => SaveSnapshotInteractive();
+            pSnap.Controls.Add(btnSaveSnap);
+            pnlAdv.Controls.Add(pSnap);
+
+            // ---------- 热键（右下角：开关 + 六个全局键位） ----------
+            var p6 = new GroupBox { Text = "热键", Width = 360, Height = 178, Margin = new Padding(0, 0, 0, 8) };
+            chkHkArm = new CheckBox { Text = "启用全局热键", Left = 14, Top = 22, AutoSize = true };
+            chkHkArm.CheckedChanged += (s, e) => { if (!loading) ApplyArm(chkHkArm.Checked); };
+            p6.Controls.Add(chkHkArm);
 
             p6.Controls.Add(new Label { Text = "扫描", Left = 14, Top = 54, AutoSize = true });
             txtHkScan = new TextBox { Left = 52, Top = 50, Width = 96 };
@@ -875,42 +942,29 @@ namespace ScandTool
             p6.Controls.Add(new Label { Text = "禁用", Left = 14, Top = 106, AutoSize = true });
             txtHkDisable = new TextBox { Left = 52, Top = 102, Width = 96 };
             p6.Controls.Add(txtHkDisable);
-            btnHkApply = new Button { Text = "应用", Left = 200, Top = 100, Width = 96, Height = 26 };
+            p6.Controls.Add(new Label { Text = "隐藏", Left = 162, Top = 106, AutoSize = true });
+            txtHkHide = new TextBox { Left = 200, Top = 102, Width = 96 };
+            p6.Controls.Add(txtHkHide);
+
+            btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 336, Height = 30 };
             btnHkApply.Click += (s, e) => ApplyHotkeySettings();
             p6.Controls.Add(btnHkApply);
-            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n键位写法：PgDn / Pause / Ctrl+F1 / Alt+M");
-
-            // 载入设置：只用「能力快照」保存过的参数集
-            lblSnap = new Label { Text = "载入设置", Left = 14, Top = 138, AutoSize = true };
-            p6.Controls.Add(lblSnap);
-            cboSnap = new ComboBox { Left = 82, Top = 134, Width = 168, DropDownStyle = ComboBoxStyle.DropDownList };
-            cboSnap.SelectedIndexChanged += (s, e) => { if (!loading && cboSnap.SelectedIndex > 0) LoadNamedSnapshot(cboSnap.SelectedItem.ToString()); };
-            p6.Controls.Add(cboSnap);
-            btnLoadSnap = new Button { Text = "载入", Left = 256, Top = 133, Width = 62, Height = 26 };
-            btnLoadSnap.Click += (s, e) =>
-            {
-                if (cboSnap.SelectedIndex <= 0) { AddLog("先在「载入设置」下拉里选一个快照。"); return; }
-                LoadNamedSnapshot(cboSnap.SelectedItem.ToString());
-            };
-            p6.Controls.Add(btnLoadSnap);
-            btnLoadFile = new Button { Text = "载入文件…", Left = 14, Top = 164, Width = 110, Height = 26 };
-            btnLoadFile.Click += (s, e) => LoadSnapshotFromFile();
-            p6.Controls.Add(btnLoadFile);
-            lblSnapHint = new Label { Text = "快照用「维护 → 能力快照」保存", Left = 132, Top = 169, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) };
-            p6.Controls.Add(lblSnapHint);
+            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n隐藏=取消置顶并最小化（老板键），再按一次恢复\r\n键位写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
             pnlAdv.Controls.Add(p6);
             Controls.Add(pnlAdv);
 
             // 给控件加 ASCII 自动化 ID，便于 UIAutomation 脚本测试（也方便以后写自动化）
             btnScan.Name = "btnScan"; btnOpen.Name = "btnOpen"; btnBrowse.Name = "btnBrowse";
-            btnDriver.Name = "btnDriver"; btnClean.Name = "btnClean"; btnSnap.Name = "btnSnap";
+            btnDriver.Name = "btnDriver"; btnClean.Name = "btnClean";
             btnWeak.Name = "btnWeak"; btnMid.Name = "btnMid"; btnStrong.Name = "btnStrong"; btnAuto.Name = "btnAuto";
             btnDeep.Name = "btnDeep";
             txtLog.Name = "txtLog"; txtVolume.Name = "txtVolume"; txtOutRoot.Name = "txtOutRoot";
             numPage.Name = "numPage"; numHighlight.Name = "numHighlight"; numJpeg.Name = "numJpeg";
             cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed"; chkAutoClean.Name = "chkAutoClean";
             cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
-            cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth"; cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap";
+            cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth";
+            cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap"; btnSaveSnap.Name = "btnSaveSnap";
+            chkHkArm.Name = "chkHkArm"; txtHkHide.Name = "txtHkHide";
             chkMarginFix.Name = "chkMarginFix"; chkPadding.Name = "chkPadding"; numPadMm.Name = "numPadMm"; numCropMm.Name = "numCropMm";
             chkHole.Name = "chkHole"; chkBlank.Name = "chkBlank"; chkAutoFinish.Name = "chkAutoFinish"; numBlankMm.Name = "numBlankMm"; numAutoFinishSec.Name = "numAutoFinishSec"; cboHoleFill.Name = "cboHoleFill"; cboHoleMode.Name = "cboHoleMode"; btnSoft.Name = "btnSoft"; pnlAdv.Name = "pnlAdv";
 
@@ -958,7 +1012,7 @@ namespace ScandTool
             chkContinue.CheckedChanged += (s, e) => SaveCfg();
             chkAutoClean.CheckedChanged += (s, e) => SaveCfg();
             Shown += MainForm_Shown;
-            FormClosing += (s, e) => { DriverWait.Stop(); SaveCfg(); UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); };
+            FormClosing += (s, e) => { DriverWait.Stop(); SaveCfg(); UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE); };
             loading = false;
         }
 
@@ -2164,6 +2218,7 @@ namespace ScandTool
         {
             RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"));
             RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"));
+            RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"));     // 老板键常驻：不受「启用全局热键」勾选影响
             UpdateHotkeyUi();
             ApplyArm(cfg.Get("HK_Armed", "0") == "1", false);
         }
@@ -2225,6 +2280,46 @@ namespace ScandTool
             AddLog(TopMost ? "控制台已置顶" : "已取消置顶");
         }
 
+        // ---- 老板键：隐藏 / 恢复 ----
+        NotifyIcon trayTip;
+        bool hiddenByBoss;
+
+        void ToggleHide()
+        {
+            try
+            {
+                if (hiddenByBoss || WindowState == FormWindowState.Minimized)
+                {
+                    // 恢复：取消最小化、抬到前面
+                    hiddenByBoss = false;
+                    ShowUpFront();
+                    AddLog("窗口已恢复显示");
+                    return;
+                }
+
+                TopMost = false;
+                hiddenByBoss = true;
+                WindowState = FormWindowState.Minimized;
+                string combo = Hk("HK_Hide", "ScreenLock");
+                AddLog("窗口已隐藏，按 " + combo + " 恢复");
+
+                // 系统通知（气泡）：右下角弹一条，几秒后自动消失
+                if (trayTip == null)
+                {
+                    trayTip = new NotifyIcon();
+                    try { trayTip.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                    catch { trayTip.Icon = SystemIcons.Application; }
+                    trayTip.Text = "扫描控制台";
+                    trayTip.Visible = true;
+                }
+                trayTip.BalloonTipTitle = "扫描控制台";
+                trayTip.BalloonTipText = "窗口已隐藏，按 " + combo + " 恢复";
+                trayTip.BalloonTipIcon = ToolTipIcon.Info;
+                trayTip.ShowBalloonTip(4000);
+            }
+            catch (Exception ex) { Log.W("[boss] 隐藏失败：" + ex.Message); }
+        }
+
         bool ToggleByKey(Keys keyData)
         {
             if (IsKey(keyData, "HK_MultiFeed", "Alt+M")) { chkMultiFeed.Checked = !chkMultiFeed.Checked; AddLog("多页进纸检测 → " + (chkMultiFeed.Checked ? "开" : "关")); return true; }
@@ -2283,6 +2378,7 @@ namespace ScandTool
                         break;
                     case HK_VOLUME: if (hkArmed) HotkeyVolume(); break;
                     case HK_FRONT: if (hkArmed) HotkeyFront(); break;
+                    case HK_HIDE: ToggleHide(); break;
                 }
                 return;
             }
@@ -2313,12 +2409,12 @@ namespace ScandTool
                 if (txtHkFront != null) txtHkFront.Text = Hk("HK_Front", "Pause");
                 if (txtHkEnable != null) txtHkEnable.Text = Hk("HK_Enable", "Ctrl+F1");
                 if (txtHkDisable != null) txtHkDisable.Text = Hk("HK_Disable", "Alt+F1");
-                if (lblHkState != null)
+                if (txtHkHide != null) txtHkHide.Text = Hk("HK_Hide", "ScreenLock");
+                if (chkHkArm != null)
                 {
-                    lblHkState.Text = hkArmed ? "全局热键：已启用" : "全局热键：未启用";
-                    lblHkState.ForeColor = hkArmed ? Color.ForestGreen : Color.FromArgb(120, 120, 120);
+                    if (chkHkArm.Checked != hkArmed) chkHkArm.Checked = hkArmed;
+                    chkHkArm.ForeColor = hkArmed ? Color.ForestGreen : Color.FromArgb(120, 120, 120);
                 }
-                if (btnHkToggle != null) btnHkToggle.Text = hkArmed ? "禁用" : "启用";
 
                 chkMultiFeed.Text = "多页进纸检测" + HintM("HK_MultiFeed", "Alt+M");
                 chkContinue.Text = "连续扫描" + HintM("HK_Continue", "Alt+L");
@@ -2397,7 +2493,7 @@ namespace ScandTool
         void ApplyHotkeySettings()
         {
             string sScan = txtHkScan.Text.Trim(), sVol = txtHkVolume.Text.Trim(), sFront = txtHkFront.Text.Trim();
-            string sEn = txtHkEnable.Text.Trim(), sDis = txtHkDisable.Text.Trim();
+            string sEn = txtHkEnable.Text.Trim(), sDis = txtHkDisable.Text.Trim(), sHide = txtHkHide.Text.Trim();
 
             var errs = new List<string>();
             var seen = new Dictionary<string, string>();
@@ -2406,7 +2502,8 @@ namespace ScandTool
                 new KeyValuePair<string,string>("改卷号", sVol),
                 new KeyValuePair<string,string>("置顶", sFront),
                 new KeyValuePair<string,string>("启用热键", sEn),
-                new KeyValuePair<string,string>("禁用热键", sDis)
+                new KeyValuePair<string,string>("禁用热键", sDis),
+                new KeyValuePair<string,string>("隐藏窗口", sHide)
             };
             foreach (var it in items)
             {
@@ -2441,19 +2538,20 @@ namespace ScandTool
             }
 
             // 实测注册：先全部注销，再按新值注册，失败就回滚
-            UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+            UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE);
             var fails = new List<string>();
-            // 五个键都实注册一遍（哪怕当前未启用），这样能立刻发现被系统/别的程序占用
+            // 六个键都实注册一遍（哪怕当前未启用），这样能立刻发现被系统/别的程序占用
             if (!RegHot(HK_ENABLE, sEn, true)) fails.Add("启用热键 " + sEn);
             if (!RegHot(HK_DISABLE, sDis, true)) fails.Add("禁用热键 " + sDis);
             if (!RegHot(HK_SCAN, sScan, true)) fails.Add("开始扫描 " + sScan);
             if (!RegHot(HK_VOLUME, sVol, true)) fails.Add("改卷号 " + sVol);
             if (!RegHot(HK_FRONT, sFront, true)) fails.Add("置顶 " + sFront);
-            // 未启用时把这三个临时注销（探测用）
+            if (!RegHot(HK_HIDE, sHide, true)) fails.Add("隐藏窗口 " + sHide);
+            // 未启用时把这三个临时注销（探测用）；隐藏键常驻，不注销
             if (!hkArmed) { UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); }
             if (fails.Count > 0)
             {
-                UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+                UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE);
                 RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"), true);
                 RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"), true);
                 if (hkArmed)
@@ -2462,16 +2560,17 @@ namespace ScandTool
                     RegHot(HK_VOLUME, Hk("HK_Volume", "PgUp"), true);
                     RegHot(HK_FRONT, Hk("HK_Front", "Pause"), true);
                 }
+                RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"), true);
                 string msg = "这些键位被系统或其它程序占用，未生效：\r\n" + string.Join("\r\n", fails.ToArray());
                 AddLog("热键设置未生效：被占用 → " + string.Join("、", fails.ToArray()));
                 MessageBox.Show(msg, "热键设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             cfg.Set("HK_Enable", sEn); cfg.Set("HK_Disable", sDis);
-            cfg.Set("HK_Scan", sScan); cfg.Set("HK_Volume", sVol); cfg.Set("HK_Front", sFront);
+            cfg.Set("HK_Scan", sScan); cfg.Set("HK_Volume", sVol); cfg.Set("HK_Front", sFront); cfg.Set("HK_Hide", sHide);
             SaveCfg(); UpdateHotkeyUi();
-            Log.W("[hotkey] 键位已更新：" + sScan + "/" + sVol + "/" + sFront + "/" + sEn + "/" + sDis);
-            AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
+            Log.W("[hotkey] 键位已更新：" + sScan + "/" + sVol + "/" + sFront + "/" + sEn + "/" + sDis + "/" + sHide);
+            AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sHide + " 隐藏 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
         }
 
         // 续扫提示自动完成：把界面开关同步到监听线程
