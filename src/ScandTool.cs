@@ -1687,15 +1687,25 @@ namespace ScandTool
             foreach (var name in new[] { "FJTWMKIC", "wiawow64" })
                 foreach (var p in Process.GetProcessesByName(name))
                     try { p.Kill(); AddLog("已结束 " + name + " (PID " + p.Id + ")"); } catch { }
-            Thread.Sleep(1200);
-            try { scanner.Exit(); } catch { }
-            Thread.Sleep(400);
-            scanner = CreateEngine();
-            scanner.SetFilter(cfg.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"));
-            scanner.Init();
-            apiReady = true;
-            AddLog("深度复位完成，引擎已重建（" + scanner.EngineName + "）。");
-            try { var l = scanner.ListScanners(Handle); AddLog("复位后枚举到 " + (l == null ? 0 : l.Length) + " 台扫描仪：" + (l == null ? "" : string.Join(" | ", l))); } catch (Exception ex) { AddLog("复位后枚举失败：" + ex.Message); }
+            SaveCfg();                       // 先保住卷号/页号/参数，重启后接着用
+            Thread.Sleep(600);
+            // 关键：不要在进程内 CLOSEDS/CLOSEDSM —— 那会把 fjictwin.dll 从本进程卸载，
+            // 驱动若还有线程在跑就会 0xC0000005（2026-11-27 实测两次，出现在"开设置→取消"之后）。
+            // 干脆重启自己：新进程拿到的是一套全新的 DSM/DS 状态，最干净也最安全。
+            try
+            {
+                string exe = Application.ExecutablePath;
+                var psi = new ProcessStartInfo("cmd.exe", "/c timeout /t 2 >nul & start \"\" \"" + exe + "\"")
+                { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = false };
+                Process.Start(psi);
+                AddLog("已安排自动重启（约 2 秒后重开），本进程即将退出。");
+            }
+            catch (Exception ex)
+            {
+                AddLog("安排重启失败：" + ex.Message + "　请手动关掉工具再打开。");
+                return;
+            }
+            Application.Exit();
         }
 
         // ---------- 扫描 ----------

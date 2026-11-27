@@ -95,12 +95,9 @@ namespace ScandTool
         void CloseSourceQuietly()
         {
             if (src == null) return;
-            if (srcEnabled)
-            {
-                try { session.ForceStepDown(2); } catch { }
-                srcEnabled = false;
-                Thread.Sleep(1200);
-            }
+            // 不要 ForceStepDown：它会 CLOSEDS，把 fjictwin.dll 从本进程卸掉，
+            // 而驱动此刻可能还有线程在跑 → 立刻或稍后 0xC0000005（实测两次）
+            if (srcEnabled) { srcEnabled = false; Thread.Sleep(1200); }   // 给驱动一点收尾时间
             try { if (srcOpen) src.Close(); } catch (Exception ex) { Log.W("[twain] 关闭数据源异常（忽略）：" + ex.Message); }
             Log.W("[twain] 数据源已关闭");
             src = null;
@@ -145,8 +142,23 @@ namespace ScandTool
 
         public string[] ListScanners(IntPtr hwnd)
         {
-            try { return FilteredSources().Select(x => x.Name).ToArray(); }
-            catch (Exception ex) { Log.W("[twain] 枚举数据源失败：" + ex.Message); return new string[0]; }
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                try
+                {
+                    var names = FilteredSources().Select(x => x.Name).ToArray();
+                    if (names.Length > 0) return names;
+                    if (attempt == 1) { Log.W("[twain] 枚举到 0 台，400ms 后重试一次"); Thread.Sleep(400); }
+                    else return names;
+                }
+                catch (Exception ex)
+                {
+                    Log.W("[twain] 枚举数据源失败（第 " + attempt + " 次）：" + ex.Message);
+                    if (attempt == 2) return new string[0];
+                    Thread.Sleep(400);
+                }
+            }
+            return new string[0];
         }
 
         public void SetScannerName(string n) { wantedName = n ?? ""; }
@@ -278,10 +290,10 @@ namespace ScandTool
                 // 中途被打断（开盖/卡纸/取消）时，先把驱动按下去再让后面的流程继续
                 if (srcEnabled)
                 {
-                    // 只有"还处于启用状态"时才按下去；没启用时调这个会 AV（实测）
-                    try { session.ForceStepDown(2); } catch (Exception ex) { Log.W("[twain] ForceStepDown 失败（忽略）：" + ex.Message); }
+                    // 中断了但驱动还没自己收尾：等它一下，绝不 CLOSEDS（会卸载 fjictwin.dll → 崩）
+                    Log.W("[twain] 等待驱动收尾…");
                     srcEnabled = false;
-                    Thread.Sleep(800);
+                    Thread.Sleep(1500);
                 }
                 // 故意不 ds.Close()：每批都关会让 fjictwin.dll 在驱动线程还没收尾时被卸载，
                 // 表现为"扫完几十秒后突然 0xC0000005"（2026-11-27 实测，开盖中断时必现）。
@@ -310,7 +322,7 @@ namespace ScandTool
             PushCustomDsData(ds);
             bool done = false;
             bool ok = false;
-            EventHandler onDisabled = (o, e) => { done = true; };
+            EventHandler onDisabled = (o, e) => { done = true; srcEnabled = false; };
             session.SourceDisabled += onDisabled;
             try
             {
@@ -325,7 +337,8 @@ namespace ScandTool
             {
                 session.SourceDisabled -= onDisabled;
                 // 界面关掉后也要把数据源按下来，但保持打开（避免 fjictwin.dll 卸载竞态）
-                if (srcEnabled) { srcEnabled = false; try { session.ForceStepDown(2); } catch { } Thread.Sleep(600); }
+                // 界面正常关闭时驱动已自行 disable；异常退出也不要 CLOSEDS（见上面注释），只等一下
+                if (srcEnabled) { srcEnabled = false; Thread.Sleep(1200); }
             }
         }
 
