@@ -351,7 +351,7 @@ namespace ScandTool
             catch (Exception ex) { Log.W("[envcheck] 检查失败：" + ex.Message); }
             finally { try { if (eng != null) eng.Exit(); } catch { } }
             // 硬退出：跳过 AppDomain 关闭钩子，否则 NTwain 的 WPF 消息钩子在卸载时会抛"无效的窗口句柄"
-            Environment.Exit(0);
+            Process.GetCurrentProcess().Kill();   // 立即结束：跳过 NTwain/WPF 的 ProcessExit 钩子（否则报"无效的窗口句柄"）
         }
     }
 
