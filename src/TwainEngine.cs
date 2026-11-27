@@ -229,7 +229,20 @@ namespace ScandTool
             catch (Exception ex) { return "failed: " + ex.Message; }
         }
 
+        // 对外入口：开头失败（驱动刚取消/刚复位时常见）自动关掉数据源重来一次
         public void BatchScan(string tmpFolder, IntPtr hwnd)
+        {
+            try { BatchScanOnce(tmpFolder, hwnd); }
+            catch (Exception ex)
+            {
+                Log.W("[twain] 本批启动失败，关闭数据源后重试一次：" + ex.Message);
+                CloseSourceQuietly();
+                Thread.Sleep(1500);
+                BatchScanOnce(tmpFolder, hwnd);
+            }
+        }
+
+        void BatchScanOnce(string tmpFolder, IntPtr hwnd)
         {
             EnsureSession();
             Directory.CreateDirectory(tmpFolder);

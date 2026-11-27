@@ -1139,11 +1139,11 @@ namespace ScandTool
         ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
         Button btnScanner;
-        Label lblScanner;
+
         Button btnScan, btnOpen, btnBrowse, btnDriver;
         Button btnWeak, btnMid, btnStrong, btnSoft, btnAuto;
         Panel pnlAdv;
-        Label lblStatus;
+
         Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
         Label lblDrop, lblSmooth, lblSmoothHint;
         Label lblHoleFill, lblHoleMode;
@@ -1237,11 +1237,12 @@ namespace ScandTool
 
             // ---------- 漂白设定 ----------
             var g3 = new GroupBox { Text = "漂白设定　·　清除颜色", Left = 12, Top = 202, Width = 596, Height = 138 };
-            btnWeak = new Button { Text = "弱 230", Left = 14, Top = 22, Width = 74, Height = 30 };
-            btnMid = new Button { Text = "中 215", Left = 92, Top = 22, Width = 74, Height = 30 };
-            btnStrong = new Button { Text = "强 200", Left = 170, Top = 22, Width = 74, Height = 30 };
-            btnSoft = new Button { Text = "柔和", Left = 248, Top = 22, Width = 74, Height = 30 };
-            btnAuto = new Button { Text = "自动", Left = 326, Top = 22, Width = 64, Height = 30 };
+            // 顺序：柔和 → 自动 → 弱 → 中 → 强；弱/中/强做得更宽更突出（常用档位）
+            btnSoft = new Button { Text = "柔和", Left = 14, Top = 22, Width = 92, Height = 30 };
+            btnAuto = new Button { Text = "自动", Left = 112, Top = 22, Width = 92, Height = 30 };
+            btnWeak = new Button { Text = "弱 230", Left = 210, Top = 22, Width = 120, Height = 30 };
+            btnMid = new Button { Text = "中 215", Left = 336, Top = 22, Width = 120, Height = 30 };
+            btnStrong = new Button { Text = "强 200", Left = 462, Top = 22, Width = 120, Height = 30 };
             btnWeak.Click += (s, e) => SetMode(230);
             btnMid.Click += (s, e) => SetMode(215);
             btnStrong.Click += (s, e) => SetMode(200);
@@ -1254,7 +1255,7 @@ namespace ScandTool
             lblBleachNow = new Label
             {
                 Text = "当前：",
-                Left = 400, Top = 58, Width = 184, Height = 24,
+                Left = 400, Top = 62, Width = 184, Height = 24,
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleRight,
                 Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
@@ -1309,12 +1310,9 @@ namespace ScandTool
             btnDriver.Click += BtnDriver_Click;
             Controls.Add(btnDriver);
 
-            lblScanner = new Label { Text = "扫描仪：", Left = 286, Top = 400, Width = 330, Height = 18, AutoSize = false, AutoEllipsis = true, Font = new Font("Microsoft YaHei UI", 8.25F), ForeColor = Color.FromArgb(95, 95, 95) };
-            Controls.Add(lblScanner);
-            lblStatus = new Label { Text = "就绪", Left = 12, Top = 400, Width = 264, Height = 18, ForeColor = Color.DarkSlateBlue };
-            Controls.Add(lblStatus);
+            // 状态行已取消：扫描仪名显示在标题栏，进度看「开始扫描」按钮与日志框
 
-            txtLog = new TextBox { Left = 12, Top = 420, Width = 596, Height = ClientHeight - 432, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
+            txtLog = new TextBox { Left = 12, Top = 400, Width = 596, Height = ClientHeight - 412, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
             Controls.Add(txtLog);
 
             // ---------- 右侧可展开面板 ----------
@@ -1532,7 +1530,7 @@ namespace ScandTool
             numBlankMm.Value = Math.Max(0M, Math.Min(30M, cfg.GetInt("BlankMm", 4)));
             if (cfg.Get("AutoMode", "0") == "1") SetMode(-1, false);
             else if (cfg.GetInt("TonePreset", 5) == 1) SetSoft(false);
-            else lblStatus.Text = "手动漂白 " + (int)numHighlight.Value;
+                else AddLog("漂白：" + (int)numHighlight.Value + "（手动）");
             UpdateBleachNow();
             UpdateDropNow();
 
@@ -1554,7 +1552,7 @@ namespace ScandTool
             if (highlight < 0)
             {
                 cfg.Set("AutoMode", "1");
-                lblStatus.Text = "自动（不覆盖漂白值，沿用驱动侧设定）"; UpdateBleachNow();
+                AddLog("漂白：自动（不覆盖漂白值，沿用驱动侧设定）"); UpdateBleachNow();
                 if (save) AddLog("已切到「自动」模式：不再覆盖漂白值，沿用驱动侧设定");
             }
             else
@@ -1562,7 +1560,7 @@ namespace ScandTool
                 cfg.Set("AutoMode", "0");
                 cfg.Set("TonePreset", "5");   // 41021=5 = 普通色调曲线（与历史设置槽一致）
                 numHighlight.Value = highlight;
-                lblStatus.Text = "手动漂白 " + highlight; UpdateBleachNow();
+                AddLog("漂白：" + highlight + "（手动）"); UpdateBleachNow();
                 if (save) AddLog("漂白 = " + highlight + "（手动，色调预设=普通）");
             }
             if (save) SaveCfg();
@@ -1602,7 +1600,7 @@ namespace ScandTool
         {
             cfg.Set("AutoMode", "0");
             cfg.Set("TonePreset", "1");
-            lblStatus.Text = "柔和（色调预设=柔和，不改漂白值）"; UpdateBleachNow();
+                AddLog("漂白：柔和（色调预设=柔和，不改漂白值）"); UpdateBleachNow();
             if (save) { AddLog("已切到「柔和」：色调预设=柔和（41021=1），漂白值不覆盖"); SaveCfg(); }
         }
 
@@ -1844,8 +1842,8 @@ namespace ScandTool
         void UpdateInfo()
         {
             string s = cfg.Get("Scanner", "");
-            if (string.IsNullOrEmpty(s)) s = "(未选择)";
-            if (lblScanner != null) { lblScanner.Text = "扫描仪：" + s; tipHint.SetToolTip(lblScanner, s); }
+            Text = string.IsNullOrEmpty(s) ? "扫描控制台" : "扫描控制台   ——" + s;   // 扫描仪名显示在标题栏
+            try { trayTip.Text = Text; } catch { }
         }
 
         // 「扫描仪…」按钮：弹窗选择
@@ -2036,7 +2034,7 @@ namespace ScandTool
                 return;
             }
             if (scandallRunning) AddLog("提示：ScandAll PRO 正在运行，TWAIN 直连不受影响（实测不冲突）。");
-            busy = true; btnScan.Enabled = false; lblStatus.Text = "扫描中…";
+            busy = true; btnScan.Enabled = false; btnScan.Text = "扫描中…";
             int hl = (int)numHighlight.Value, start = (int)numPage.Value, jq = (int)numJpeg.Value, dpi = Dpi;
             bool mf = chkMultiFeed.Checked && chkMultiFeed.Enabled, auto = AutoMode;
             AddLog("—— 开始：卷号 " + vol + "，页号 " + start + " 起，" + (auto ? "漂白=自动" : "漂白=" + hl) + "，DPI=" + dpi + "，JPG 画质 " + jq + (mf ? "，多页进纸检测 开" : "") + " ——");
@@ -2045,17 +2043,17 @@ namespace ScandTool
             IntPtr h = owner.Handle;
             try
             {
-                lblStatus.Text = "扫描中…";
+                btnScan.Text = "扫描中…";
                 Application.DoEvents();
                 try { DoScanCore(h, vol, start, hl, jq, dpi, mf, auto); }
-                catch (Exception ex) { AddLog("出错：" + Scanner.Describe(ex)); lblStatus.Text = "出错"; }
+                catch (Exception ex) { AddLog("出错：" + Scanner.Describe(ex)); }
                 if (lastAborted)
                     AddLog("扫描中断，已归档的页面见上；要继续请再点「开始扫描」。");
             }
             finally
             {
                 try { owner.Dispose(); } catch { }
-                btnScan.Enabled = true; busy = false; SaveCfg();
+                btnScan.Enabled = true; btnScan.Text = "开 始 扫 描"; busy = false; SaveCfg();
             }
         }
 
@@ -2078,7 +2076,7 @@ namespace ScandTool
             finally
             {
                 if (owner != null) { try { owner.Dispose(); } catch { } }
-                Ui(() => { btnScan.Enabled = true; busy = false; SaveCfg(); });
+                Ui(() => { btnScan.Enabled = true; btnScan.Text = "开 始 扫 描"; busy = false; SaveCfg(); });
             }
         }
 
@@ -2148,7 +2146,7 @@ namespace ScandTool
 
             string target = Path.Combine(RootDir, vol);
             Directory.CreateDirectory(target);
-            Ui(() => lblStatus.Text = "等待进纸…");
+            Ui(() => btnScan.Text = "扫描中…");   // 整个扫描过程统一显示「扫描中…」
 
             var sw = Stopwatch.StartNew();
             bool scanOk = true;
@@ -2168,7 +2166,7 @@ namespace ScandTool
             if (files.Count == 0)
             {
                 Ui(() => AddLog(scanOk ? "没有扫到页面（纸道可能是空的）。" : "中断时暂存区里没有可用页面。"));
-                Ui(() => lblStatus.Text = scanOk ? "无输出" : "已中断");
+                Ui(() => btnScan.Text = scanOk ? "无输出" : "已中断");
                 return;
             }
 
@@ -2203,7 +2201,7 @@ namespace ScandTool
             if (moved != files.Count)
                 Ui(() => AddLog("⚠ 有 " + (files.Count - moved) + " 张没能归档，仍留在 " + Program.StagingDir));
             Ui(() => AddLog((scanOk ? "完成" : "已抢救") + "：共 " + moved + " 张，页号 " + startPage + " → " + lastPage));
-            Ui(() => lblStatus.Text = (scanOk ? "完成 " : "抢救 ") + moved + " 张");
+            Ui(() => btnScan.Text = (scanOk ? "完成 " : "抢救 ") + moved + " 张");
         }
 
         void MaterializeProfile(int highlight, int dpi, bool multifeed, bool auto, bool cont, int jpegQuality = 7)
