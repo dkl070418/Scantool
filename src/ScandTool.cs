@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.4";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.5";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -345,7 +345,7 @@ namespace ScandTool
             catch (Exception ex) { Log.W("[envcheck] 引擎初始化失败：" + ex.Message); eng = null; }
             try
             {
-                string report = EnvCheck.Format(EnvCheck.Run(eng, c, 0, "（命令行模式不探测能力表）"));
+                string report = EnvCheck.Format(EnvCheck.Run(eng, c, 0, "（命令行模式不探测能力表）", null));
                 File.WriteAllText(Path.Combine(LogDir, "envcheck.txt"), report, Encoding.UTF8);
             }
             catch (Exception ex) { Log.W("[envcheck] 检查失败：" + ex.Message); }
@@ -558,7 +558,7 @@ namespace ScandTool
             catch { return false; }
         }
 
-        public static List<Item> Run(IScanEngine engine, Cfg cfg, int capCount, string capSource)
+        public static List<Item> Run(IScanEngine engine, Cfg cfg, int capCount, string capSource, string hotkeyInfo = null)
         {
             var L = new List<Item>();
             // 1) 本体
@@ -613,6 +613,11 @@ namespace ScandTool
 
             // 5) 能力探测
             Add(L, capCount > 20 ? "OK" : "WARN", "能力探测：" + capCount + " 项，来源 " + (string.IsNullOrEmpty(capSource) ? "<未知>" : capSource));
+
+            // 5b) 全局热键状态
+            if (!string.IsNullOrEmpty(hotkeyInfo))
+                foreach (var line in hotkeyInfo.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    Add(L, "INFO", line.TrimEnd());
 
             // 6) 数据源枚举
             if (engine != null)
@@ -1140,6 +1145,8 @@ namespace ScandTool
         readonly List<string> capGated = new List<string>();
         ToolTip tipHint = new ToolTip();
         HotkeyBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide;
+        readonly Dictionary<int, string> hkRegistered = new Dictionary<int, string>();   // id → 实际注册成功的键位
+        Form frmHkTest;                                                                  // 「热键测试」对话框
         Button btnHkApply;
         bool hkArmed;
         const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005, HK_HIDE = 0x9006;
@@ -1436,7 +1443,12 @@ namespace ScandTool
             txtHkHide = new HotkeyBox { Left = 200, Top = 102, Width = 96 };
             p6.Controls.Add(txtHkHide);
 
-            btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 336, Height = 30 };
+            btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 236, Height = 30 };
+            var btnHkTest = new Button { Text = "热键测试", Left = 252, Top = 136, Width = 96, Height = 30 };
+            btnHkTest.Name = "btnHkTest";
+            btnHkTest.Click += (s, e) => RunHotkeyTest();
+            tipHint.SetToolTip(btnHkTest, "真按一下热键，确认系统/别的程序有没有把它拦走（按键精灵这类钩子不会在注册时报冲突）");
+            p6.Controls.Add(btnHkTest);
             btnHkApply.Click += (s, e) => ApplyHotkeySettings();
             foreach (var hb in new[] { txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide })
             {
@@ -1911,7 +1923,7 @@ namespace ScandTool
             string report;
             try
             {
-                var items = EnvCheck.Run(scanner, cfg, capSupport == null ? 0 : capSupport.Count, capProbeSource);
+                var items = EnvCheck.Run(scanner, cfg, capSupport == null ? 0 : capSupport.Count, capProbeSource, HotkeyStatusText());
                 report = EnvCheck.Format(items);
             }
             catch (Exception ex) { report = "环境检查自身出错：" + ex.Message; }
@@ -2810,11 +2822,118 @@ namespace ScandTool
                 Log.W("[hotkey] 注册失败(被占用?)：" + text + " id=" + id);
                 if (!silent) AddLog("⚠ 热键注册失败（可能被别的程序占用）：" + text);
             }
-            else Log.W("[hotkey] 注册成功：" + text + " id=" + id);
+            else { Log.W("[hotkey] 注册成功：" + text + " id=" + id); hkRegistered[id] = text; }
+            if (!ok) hkRegistered.Remove(id);
             return ok;
         }
 
-        void UnregHot(int id) { try { HotkeyApi.UnregisterHotKey(Handle, id); } catch { } }
+        void UnregHot(int id) { try { HotkeyApi.UnregisterHotKey(Handle, id); } catch { } hkRegistered.Remove(id); }
+
+        string NameOfHk(int id)
+        {
+            switch (id)
+            {
+                case HK_SCAN: return "开始扫描";
+                case HK_VOLUME: return "改卷号";
+                case HK_FRONT: return "置顶";
+                case HK_ENABLE: return "启用热键";
+                case HK_DISABLE: return "禁用热键";
+                case HK_HIDE: return "隐藏窗口";
+                default: return "id=" + id;
+            }
+        }
+
+        KeyValuePair<int, string>[] HkRows()
+        {
+            return new[]
+            {
+                new KeyValuePair<int, string>(HK_ENABLE,  Hk("HK_Enable",  "Ctrl+F1")),
+                new KeyValuePair<int, string>(HK_DISABLE, Hk("HK_Disable", "Alt+F1")),
+                new KeyValuePair<int, string>(HK_HIDE,    Hk("HK_Hide",    "ScreenLock")),
+                new KeyValuePair<int, string>(HK_SCAN,    Hk("HK_Scan",    "PgDn")),
+                new KeyValuePair<int, string>(HK_VOLUME,  Hk("HK_Volume",  "PgUp")),
+                new KeyValuePair<int, string>(HK_FRONT,   Hk("HK_Front",   "Pause"))
+            };
+        }
+
+        // 给「环境检查」用的热键状态文本
+        string HotkeyStatusText()
+        {
+            var sb = new StringBuilder();
+            foreach (var kv in HkRows())
+            {
+                string st = hkRegistered.ContainsKey(kv.Key) ? "已注册"
+                          : (kv.Key == HK_SCAN || kv.Key == HK_VOLUME || kv.Key == HK_FRONT) && !hkArmed ? "未注册（全局热键处于禁用状态）"
+                          : "未注册（被占用或写法有问题，见日志）";
+                sb.AppendLine("热键 " + NameOfHk(kv.Key) + " = " + kv.Value + "　→ " + st);
+            }
+            sb.AppendLine("提示：按键精灵 / AutoHotkey 这类工具用键盘钩子抢键，RegisterHotKey 不会报冲突；要确认请用「热键测试」真按一下。");
+            return sb.ToString();
+        }
+
+        // 热键测试：8 秒内真按一下，看 WM_HOTKEY 有没有到。能抓出"钩子抢键"这种注册层看不见的冲突。
+        void RunHotkeyTest()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("8 秒内请按一下下面任意一个热键（推荐按「启用热键」）：");
+            sb.AppendLine();
+            foreach (var kv in HkRows())
+            {
+                bool reg = hkRegistered.ContainsKey(kv.Key);
+                bool needsArm = kv.Key == HK_SCAN || kv.Key == HK_VOLUME || kv.Key == HK_FRONT;
+                sb.AppendLine("    " + NameOfHk(kv.Key) + "：" + kv.Value + (reg ? "（已注册）" : needsArm && !hkArmed ? "（未注册：全局热键已禁用）" : "（未注册：被占用？）"));
+            }
+            sb.AppendLine();
+            sb.AppendLine("按到就立刻提示成功；没反应说明被别的程序拦走了。");
+
+            using (var dlg = new Form
+            {
+                Text = "热键测试",
+                ClientSize = new Size(470, 300),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                ShowInTaskbar = false,
+                Font = this.Font
+            })
+            {
+                dlg.Controls.Add(new Label { Text = sb.ToString(), Left = 14, Top = 12, Width = 442, Height = 220 });
+                var btnCancel = new Button { Text = "取消", Left = 366, Top = 250, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
+                dlg.Controls.Add(btnCancel);
+                dlg.CancelButton = btnCancel;
+                var timer = new System.Windows.Forms.Timer { Interval = 8000 };
+                timer.Tick += (s2, e2) =>
+                {
+                    timer.Stop();
+                    if (dlg.DialogResult == DialogResult.None) { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); }
+                };
+                frmHkTest = dlg;
+                timer.Start();
+                DialogResult r;
+                try { r = dlg.ShowDialog(this); }
+                finally { timer.Stop(); timer.Dispose(); frmHkTest = null; }
+
+                if (r == DialogResult.OK && dlg.Tag is int)
+                {
+                    string name = NameOfHk((int)dlg.Tag);
+                    AddLog("热键测试：收到「" + name + "」");
+                    MessageBox.Show("收到热键：" + name + "　工作正常。", "热键测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    AddLog("热键测试：8 秒内没有收到任何热键");
+                    MessageBox.Show(
+                        "8 秒内没有收到热键。常见原因：\r\n\r\n" +
+                        "1) 按键精灵 / AutoHotkey / 输入法 用键盘钩子把键拦走了\r\n" +
+                        "   —— 这种情况 RegisterHotKey 不会报冲突，我们只能这样测出来；\r\n" +
+                        "2) 你按的是 扫描/卷号/置顶，而「启用全局热键」没勾（这三键平时不注册）；\r\n" +
+                        "3) 键位被系统、显卡驱动或品牌机热键占用。\r\n\r\n" +
+                        "建议：先关掉按键精灵再测；或换个键位再试。",
+                        "热键测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
 
         // ---- 录入键位期间临时释放全局热键 ----
         // 不释放的话，已经在用的键（PgDn / PgUp / Pause / Ctrl+F1 …）按下时会被系统直接送给本窗口处理，
@@ -2999,6 +3118,12 @@ namespace ScandTool
             {
                 int id = m.WParam.ToInt32();
                 Log.W("[hotkey] WM_HOTKEY id=" + id);
+                // 「热键测试」窗口开着时，任何热键先当作测试结果，不执行动作
+                if (frmHkTest != null && !frmHkTest.IsDisposed)
+                {
+                    try { frmHkTest.Tag = id; frmHkTest.DialogResult = DialogResult.OK; frmHkTest.Close(); } catch { }
+                    return;
+                }
                 switch (id)
                 {
                     case HK_ENABLE: ApplyArm(true); break;
