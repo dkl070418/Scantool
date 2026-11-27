@@ -70,10 +70,44 @@ namespace ScandTool
         }
 
         // ---------------- 数据源 ----------------
-        public string[] ListScanners(IntPtr hwnd)
+        // 只列"我们要的"扫描仪：TWAIN 管理器会把这台机上所有数据源都列出来
+        // （本机还装着 Uniscan 平板、甚至别的厂商的 DS），旧 ScandAll 版只返回它自己认得的机器。
+        // 过滤器来自 config.ini 的 ScannerFilter（分号分隔关键字，命中产品名/厂商/系列任一即可）。
+        string filter = "FUJITSU;fi-;PaperStream";
+
+        public void SetFilter(string keywords)
+        {
+            filter = keywords == null ? "" : keywords.Trim();
+            Log.W("[twain] 数据源过滤器 = " + (filter.Length == 0 ? "<不过滤>" : filter));
+        }
+
+        bool MatchesFilter(DataSource x)
+        {
+            if (string.IsNullOrEmpty(filter)) return true;
+            string hay = (x.Name ?? "") + " " + (x.Manufacturer ?? "") + " " + (x.ProductFamily ?? "");
+            foreach (var k in filter.Split(new[] { ';', ',', '|' }, StringSplitOptions.RemoveEmptyEntries))
+                if (hay.IndexOf(k.Trim(), StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        List<DataSource> FilteredSources()
         {
             EnsureSession();
-            try { return session.GetSources().Select(x => x.Name).ToArray(); }
+            var all = session.GetSources().ToList();
+            var hit = all.Where(MatchesFilter).ToList();
+            if (hit.Count == 0)
+            {
+                if (all.Count > 0) Log.W("[twain] 过滤器「" + filter + "」没匹配到任何数据源，回退为全部 " + all.Count + " 个");
+                hit = all;
+            }
+            var excluded = all.Where(x => !hit.Contains(x)).Select(x => x.Name).ToList();
+            if (excluded.Count > 0) Log.W("[twain] 已按过滤器排除：" + string.Join(" | ", excluded.ToArray()));
+            return hit;
+        }
+
+        public string[] ListScanners(IntPtr hwnd)
+        {
+            try { return FilteredSources().Select(x => x.Name).ToArray(); }
             catch (Exception ex) { Log.W("[twain] 枚举数据源失败：" + ex.Message); return new string[0]; }
         }
 
@@ -82,9 +116,8 @@ namespace ScandTool
 
         DataSource PickSource()
         {
-            EnsureSession();
-            var all = session.GetSources().ToList();
-            if (all.Count == 0) throw new Exception("枚举不到任何 TWAIN 数据源（驱动没装好或扫描仪没开机）");
+            var all = FilteredSources();
+            if (all.Count == 0) throw new Exception("枚举不到 TWAIN 数据源（驱动没装好、扫描仪没开机，或 ScannerFilter 把机器都过滤掉了）");
             DataSource pick = null;
             if (!string.IsNullOrEmpty(wantedName))
             {

@@ -486,6 +486,7 @@ namespace ScandTool
         string[] ListProfiles();
         void LoadProfile(string name);
         string[] ListScanners(IntPtr hwnd);
+        void SetFilter(string keywords);           // 数据源关键字过滤（只留 fi 系列那类高速机）；ScandAll 版忽略
         void SetScannerName(string name);
         string GetScannerNameRaw();
         void SetJPEGQuality(int rate1to7);
@@ -499,6 +500,7 @@ namespace ScandTool
         Assembly asm; Type tBP, tScan; object bp, sc;
         public string EngineName { get { return "ScandAll PRO API"; } }
         public void ApplyProfileXml(string xml) { }     // ScandAll 版靠 public_profiles 里的 .ini/.dsi，不需要单独下发
+        public void SetFilter(string keywords) { }      // ScandAll 的 GetScannerList 本来就只返回它认得的机器
 
         public void Init()
         {
@@ -1060,6 +1062,7 @@ namespace ScandTool
             Controls.Add(btnOpen);
             btnScanner = new Button { Text = "选择扫描仪", Left = 314, Top = 348, Width = 110, Height = 46 };
             btnScanner.Click += (s, e) => ChooseScanner();
+            tipHint.SetToolTip(btnScanner, "只列出配置里 ScannerFilter 命中的机器（默认只留富士通 fi 系列高速机）\r\n本机另外装着的平板/别家扫描仪不会出现在这里；要放开就改 config.ini 的 ScannerFilter");
             Controls.Add(btnScanner);
             btnDriver = new Button { Text = "PaperStreamIP", Left = 430, Top = 348, Width = 178, Height = 46 };
             btnDriver.Click += BtnDriver_Click;
@@ -1478,6 +1481,7 @@ namespace ScandTool
             try
             {
                 scanner = CreateEngine();
+                scanner.SetFilter(cfg.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"));
                 scanner.Init(); apiReady = true;
                 AddLog("扫描引擎：" + scanner.EngineName);
                 var profs = scanner.ListProfiles();
@@ -1687,6 +1691,7 @@ namespace ScandTool
             try { scanner.Exit(); } catch { }
             Thread.Sleep(400);
             scanner = CreateEngine();
+            scanner.SetFilter(cfg.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"));
             scanner.Init();
             apiReady = true;
             AddLog("深度复位完成，引擎已重建（" + scanner.EngineName + "）。");
