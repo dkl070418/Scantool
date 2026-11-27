@@ -888,7 +888,7 @@ namespace ScandTool
         TextBox txtVolume, txtOutRoot;
         NumericUpDown numPage, numHighlight, numJpeg;
         ComboBox cboDpi, cboWb, cboFeeder;
-        CheckBox chkMultiFeed, chkAutoClean, chkContinue;
+        CheckBox chkMultiFeed, chkContinue;
         CheckBox chkMarginFix, chkPadding, chkHole, chkBlank, chkAutoFinish;
         NumericUpDown numPadMm, numBlankMm;
         NumericUpDown numCropMm;          // 41000 边缘裁剪·边距（FIX32，mm）
@@ -900,7 +900,7 @@ namespace ScandTool
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
         Button btnScanner;
         Label lblScanner;
-        Button btnScan, btnOpen, btnBrowse, btnDriver, btnClean;
+        Button btnScan, btnOpen, btnBrowse, btnDriver;
         Button btnWeak, btnMid, btnStrong, btnSoft, btnAuto;
         Panel pnlAdv;
         Label lblStatus;
@@ -1076,21 +1076,18 @@ namespace ScandTool
             // ---------- 右侧可展开面板 ----------
             pnlAdv = new FlowLayoutPanel { Left = LeftPanelRight, Top = 6, Width = 380, Height = ClientHeight - 18, Visible = true,
                                            FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-            var p1 = new GroupBox { Text = "扫描流程", Width = 360, Height = 108, Margin = new Padding(0, 0, 0, 8) };
+            var p1 = new GroupBox { Text = "扫描流程", Width = 360, Height = 80, Margin = new Padding(0, 0, 0, 8) };
             chkContinue = new CheckBox { Text = "连续扫描", Left = 14, Top = 20, AutoSize = true };
             chkContinue.CheckedChanged += (s, e) => SaveCfg();
             p1.Controls.Add(chkContinue);
-            chkAutoClean = new CheckBox { Text = "自动结束 ScandAll", Left = 14, Top = 46, AutoSize = true, Checked = true };
-            chkAutoClean.CheckedChanged += (s, e) => SaveCfg();
-            p1.Controls.Add(chkAutoClean);
-            chkAutoFinish = new CheckBox { Text = "续扫提示自动完成", Left = 14, Top = 76, AutoSize = true, Checked = true };
+            chkAutoFinish = new CheckBox { Text = "续扫提示自动完成", Left = 14, Top = 48, AutoSize = true, Checked = true };
             chkAutoFinish.CheckedChanged += (s, e) => { ApplyAutoFinish(); SaveCfg(); };
             p1.Controls.Add(chkAutoFinish);
             // 等待阈值（config.ini 的 AutoFinishWait）：改完立刻生效，不用重启
-            numAutoFinishSec = new NumericUpDown { Left = 150, Top = 72, Width = 56, Minimum = 0, Maximum = 120, Value = 5 };
+            numAutoFinishSec = new NumericUpDown { Left = 150, Top = 44, Width = 56, Minimum = 0, Maximum = 120, Value = 5 };
             numAutoFinishSec.ValueChanged += (s, e) => { ApplyAutoFinish(); SaveCfg(); };
             p1.Controls.Add(numAutoFinishSec);
-            lblAutoFinishSec = new Label { Text = "秒（0=不自动点）", Left = 212, Top = 76, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
+            lblAutoFinishSec = new Label { Text = "秒（0=不自动点）", Left = 212, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
             p1.Controls.Add(lblAutoFinishSec);
             pnlAdv.Controls.Add(p1);
 
@@ -1154,14 +1151,11 @@ namespace ScandTool
             pnlAdv.Controls.Add(pBlank);
 
             var p5 = new GroupBox { Text = "维护", Width = 360, Height = 92, Margin = new Padding(0, 0, 0, 8) };
-            btnClean = new Button { Text = "清理 ScandAll 进程", Left = 12, Top = 22, Width = 166, Height = 30 };
-            btnClean.Click += (s, e) => { CleanupProcesses(true); };
-            p5.Controls.Add(btnClean);
-            var btnDeep = new Button { Text = "深度复位", Left = 186, Top = 22, Width = 166, Height = 30 };
+            var btnDeep = new Button { Text = "深度复位", Left = 12, Top = 22, Width = 336, Height = 30 };
             btnDeep.Name = "btnDeep";
-            btnDeep.Click += (s, e) => { if (MessageBox.Show("深度复位会结束驱动宿主进程并重建接口，正在扫描时会中断。继续？", "扫描工具", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) DeepReset(); };
+            btnDeep.Click += (s, e) => { if (MessageBox.Show("深度复位会结束驱动宿主进程并重建接口（也会顺手结束 ScandAll PRO），正在扫描时会中断。继续？", "扫描工具", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) DeepReset(); };
             p5.Controls.Add(btnDeep);
-            p5.Controls.Add(new Label { Text = "驱动出问题时才用「深度复位」", Left = 12, Top = 62, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
+            p5.Controls.Add(new Label { Text = "扫描仪/驱动卡住时用「深度复位」", Left = 12, Top = 62, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
             pnlAdv.Controls.Add(p5);
 
             // ---------- 预设配置（能力快照的保存 / 载入） ----------
@@ -1235,12 +1229,12 @@ namespace ScandTool
 
             // 给控件加 ASCII 自动化 ID，便于 UIAutomation 脚本测试（也方便以后写自动化）
             btnScan.Name = "btnScan"; btnOpen.Name = "btnOpen"; btnBrowse.Name = "btnBrowse";
-            btnDriver.Name = "btnDriver"; btnClean.Name = "btnClean";
+            btnDriver.Name = "btnDriver";
             btnWeak.Name = "btnWeak"; btnMid.Name = "btnMid"; btnStrong.Name = "btnStrong"; btnAuto.Name = "btnAuto";
             btnDeep.Name = "btnDeep";
             txtLog.Name = "txtLog"; txtVolume.Name = "txtVolume"; txtOutRoot.Name = "txtOutRoot";
             numPage.Name = "numPage"; numHighlight.Name = "numHighlight"; numJpeg.Name = "numJpeg";
-            cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed"; chkAutoClean.Name = "chkAutoClean";
+            cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed";
             cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
             cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth";
             cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap"; btnSaveSnap.Name = "btnSaveSnap";
@@ -1261,7 +1255,7 @@ namespace ScandTool
             cboDpi.SelectedItem = dpi;
             chkMultiFeed.Checked = cfg.Get("MultiFeed", "0") == "1";
             chkContinue.Checked = cfg.Get("Continue", "0") == "1";
-            chkAutoClean.Checked = cfg.Get("AutoClean", "1") == "1";
+
             cboWb.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("WbFollower", 0)));
             cboDrop.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("DropColor", 0)));
             numSmooth.Value = Math.Max(-5M, Math.Min(5M, cfg.GetInt("Smoothness", -5)));
@@ -1290,7 +1284,7 @@ namespace ScandTool
             cboDpi.SelectedIndexChanged += (s, e) => SaveCfg();
             chkMultiFeed.CheckedChanged += (s, e) => SaveCfg();
             chkContinue.CheckedChanged += (s, e) => SaveCfg();
-            chkAutoClean.CheckedChanged += (s, e) => SaveCfg();
+
             Shown += MainForm_Shown;
             FormClosing += (s, e) => { DriverWait.Stop(); SaveCfg(); UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE); };
             loading = false;
@@ -1490,14 +1484,17 @@ namespace ScandTool
                 if (profs != null && profs.Length > 0) AddLog("ScandAll 配置：" + string.Join(", ", profs));
                 if (scanner is TwainScanner)
                 {
-                    if (chkAutoClean != null) { chkAutoClean.Checked = false; chkAutoClean.Enabled = false; chkAutoClean.Text = "自动结束 ScandAll（TWAIN 模式不需要）"; }
+    
                     AddLog("TWAIN 模式：参数通过 CUSTOMDSDATA 直接交给驱动，不写 C:\\ProgramData，也不需要 ScandAll PRO");
                 }
                 SuggestPageStart();
                 CheckScanners(true);
             }
             catch (Exception ex) { apiReady = false; AddLog("API 初始化失败：" + Scanner.Describe(ex)); }
-            if (Process.GetProcessesByName("ScandAllPro").Length > 0) AddLog("⚠ ScandAll PRO 正在运行 —— 点扫描/设置时会自动结束它（可在下方取消勾选）。");
+            if (Process.GetProcessesByName("ScandAllPro").Length > 0)
+                AddLog(scanner is TwainScanner
+                    ? "提示：ScandAll PRO 正在运行，TWAIN 直连不受影响（实测不冲突）。"
+                    : "⚠ ScandAll PRO 正在运行 —— 扫描前需要关掉它（或用「深度复位」一键清理）。");
             AddLog("参数映射：色调自动=4352，色调预设=41021（5普通/1柔和），多页进纸=32817，白平衡跟踪=40995，清除颜色=40985，光滑度=40960(自动)+41061(白色)，进纸来源=4115+32818（可在 config.ini 调整）");
             AddLog("[cfg] 读入: " + cfg.Dump());
             AddLog("[cfg] 控件: JPG=" + (int)numJpeg.Value + " DPI=" + (cboDpi.SelectedItem ?? "<null>") + " 多页=" + chkMultiFeed.Checked + " 连续=" + chkContinue.Checked + " 自动=" + AutoMode + " 预设=" + cfg.GetInt("TonePreset", 5) + " 漂白=" + (int)numHighlight.Value + " 白平衡=" + (cboWb.SelectedItem ?? "<null>") + " 清除颜色=" + (cboDrop.SelectedItem ?? "<null>") + "/光滑度" + (int)numSmooth.Value + " 右侧面板=" + (pnlAdv.Visible ? "展开" : "收起") + " 卷号=" + txtVolume.Text + " 页号=" + (int)numPage.Value);
@@ -1544,7 +1541,7 @@ namespace ScandTool
             cfg.Set("AutoFinishWait", ((int)numAutoFinishSec.Value).ToString());
             cfg.Set("BlankMm", ((int)numBlankMm.Value).ToString());
 
-            cfg.Set("AutoClean", chkAutoClean.Checked ? "1" : "0");
+
             cfg.Save();
         }
 
@@ -1678,9 +1675,10 @@ namespace ScandTool
         }
 
         // 深度复位：连 DS 宿主一起清掉，然后重建 API 实例（仅在普通流程反复失败时用）
+        // 深度复位：连 DS 宿主一起清掉，然后按当前配置重建引擎（TWAIN 版会重开会话）
         void DeepReset()
         {
-            AddLog("执行深度复位…");
+            AddLog("执行深度复位…（引擎：" + scanner.EngineName + "）");
             CleanupProcesses(true);
             foreach (var name in new[] { "FJTWMKIC", "wiawow64" })
                 foreach (var p in Process.GetProcessesByName(name))
@@ -1688,10 +1686,11 @@ namespace ScandTool
             Thread.Sleep(1200);
             try { scanner.Exit(); } catch { }
             Thread.Sleep(400);
-            scanner = new Scanner();
+            scanner = CreateEngine();
             scanner.Init();
             apiReady = true;
-            AddLog("深度复位完成，API 已重建。");
+            AddLog("深度复位完成，引擎已重建（" + scanner.EngineName + "）。");
+            try { var l = scanner.ListScanners(Handle); AddLog("复位后枚举到 " + (l == null ? 0 : l.Length) + " 台扫描仪：" + (l == null ? "" : string.Join(" | ", l))); } catch (Exception ex) { AddLog("复位后枚举失败：" + ex.Message); }
         }
 
         // ---------- 扫描 ----------
@@ -1709,12 +1708,16 @@ namespace ScandTool
             string key = RootDir + "|" + vol;
             if (key != lastSuggestKey && !pageEditedByUser) SuggestPageStart();
             if (!apiReady) { MessageBox.Show("扫描接口未就绪，请看日志。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
-            if (chkAutoClean.Checked) CleanupProcesses(true);
-            else if (Process.GetProcessesByName("ScandAllPro").Length > 0)
+
+            // ScandAll PRO 开着不冲突（2026-11-27 实测：TWAIN 直连照样能 Open/Enable 并正常扫描）；
+            // 只有走 scandall 引擎时才需要它先让路。
+            bool scandallRunning = Process.GetProcessesByName("ScandAllPro").Length > 0;
+            if (scandallRunning && !(scanner is TwainScanner))
             {
-                MessageBox.Show("ScandAll PRO 正在运行。请关闭它，或勾选「自动结束 ScandAll 相关进程」。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("当前用的是 ScandAll 引擎，但 ScandAll PRO 正在运行。\n请先关掉它（或用「深度复位」一键清理）再扫描。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            if (scandallRunning) AddLog("提示：ScandAll PRO 正在运行，TWAIN 直连不受影响（实测不冲突）。");
             busy = true; btnScan.Enabled = false; lblStatus.Text = "扫描中…";
             int hl = (int)numHighlight.Value, start = (int)numPage.Value, jq = (int)numJpeg.Value, dpi = Dpi;
             bool mf = chkMultiFeed.Checked && chkMultiFeed.Enabled, auto = AutoMode;
@@ -2061,7 +2064,7 @@ namespace ScandTool
         {
             if (busy) return;
             if (!apiReady) { MessageBox.Show("扫描接口未就绪。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
-            if (chkAutoClean.Checked) CleanupProcesses(true);
+
             busy = true; btnDriver.Enabled = false;
             var owner = new Form { Text = "DriverOwner", Width = 240, Height = 120 };
             IntPtr hw = owner.Handle;
@@ -2666,7 +2669,7 @@ namespace ScandTool
         {
             if (IsKey(keyData, "HK_MultiFeed", "Alt+M")) { chkMultiFeed.Checked = !chkMultiFeed.Checked; AddLog("多页进纸检测 → " + (chkMultiFeed.Checked ? "开" : "关")); return true; }
             if (IsKey(keyData, "HK_Continue", "Alt+L")) { chkContinue.Checked = !chkContinue.Checked; AddLog("连续扫描 → " + (chkContinue.Checked ? "开" : "关")); return true; }
-            if (IsKey(keyData, "HK_AutoClean", "Alt+C")) { chkAutoClean.Checked = !chkAutoClean.Checked; AddLog("自动结束 ScandAll → " + (chkAutoClean.Checked ? "开" : "关")); return true; }
+
             if (IsKey(keyData, "HK_MarginFix", "Alt+R")) { chkMarginFix.Checked = !chkMarginFix.Checked; AddLog("边缘修复 → " + (chkMarginFix.Checked ? "开" : "关")); return true; }
             if (IsKey(keyData, "HK_Padding", "Alt+P")) { chkPadding.Checked = !chkPadding.Checked; AddLog("页边填补 → " + (chkPadding.Checked ? "开" : "关")); return true; }
             if (IsKey(keyData, "HK_Hole", "Alt+H")) { chkHole.Checked = !chkHole.Checked; AddLog("消除装订孔 → " + (chkHole.Checked ? "开" : "关")); return true; }
@@ -2760,7 +2763,7 @@ namespace ScandTool
 
                 chkMultiFeed.Text = "多页进纸检测" + HintM("HK_MultiFeed", "Alt+M");
                 chkContinue.Text = "连续扫描" + HintM("HK_Continue", "Alt+L");
-                chkAutoClean.Text = "自动结束 ScandAll" + HintM("HK_AutoClean", "Alt+C");
+
                 chkMarginFix.Text = "边缘修复" + HintM("HK_MarginFix", "Alt+R");
                 chkPadding.Text = "页边填补" + HintM("HK_Padding", "Alt+P");
                 chkHole.Text = "启用" + HintM("HK_Hole", "Alt+H");
@@ -2857,7 +2860,7 @@ namespace ScandTool
                 else seen[norm] = it.Key;
             }
             // 与窗口内 Alt 快捷键对撞
-            string[] altKeys = { "HK_MultiFeed","HK_Continue","HK_AutoClean","HK_MarginFix","HK_Padding","HK_Hole","HK_Blank",
+            string[] altKeys = { "HK_MultiFeed","HK_Continue","HK_MarginFix","HK_Padding","HK_Hole","HK_Blank",
                                  "HK_Wb","HK_Drop","HK_Smooth","HK_Feeder","HK_HoleFill","HK_HoleMode","HK_Dpi","HK_Jpeg",
                                  "HK_Bleach1","HK_Bleach2","HK_Bleach3","HK_Bleach4","HK_Bleach5" };
             var altSeen = new Dictionary<string, string>();

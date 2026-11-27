@@ -1,0 +1,2512 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using System.Xml;
+
+namespace ScandTool
+{
+    static class Program
+    {
+        // 便携：工作目录跟着 exe 走（本机 exe 就在 H:\Software\Scand，行为不变）
+        public static readonly string Base = ResolveBase();
+        // ScandAll PRO 安装目录：按常见位置依次探测，不写死盘符
+        public static readonly string AppDir = FindScandAllApp();
+        public static readonly string ApiDir = Path.Combine(AppDir, "API");
+        public static readonly string ProfileDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            @"ScandAllPRO\public_profiles");
+        public const string ProfileName = "ScanTool";
+        public const string ToolVersion = "1.0.0";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+
+        static string ResolveBase()
+        {
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                if (!string.IsNullOrEmpty(exeDir)) return exeDir;
+            }
+            catch { }
+            return @"H:\Software\Scand";
+        }
+
+        static string FindScandAllApp()
+        {
+            var cands = new List<string>();
+            try
+            {
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrEmpty(pf86)) cands.Add(Path.Combine(pf86, @"fiScanner\ScandAll PRO"));
+                if (!string.IsNullOrEmpty(pf)) cands.Add(Path.Combine(pf, @"fiScanner\ScandAll PRO"));
+            }
+            catch { }
+            cands.Add(@"C:\Program Files (x86)\fiScanner\ScandAll PRO");
+            foreach (var c in cands) { try { if (Directory.Exists(Path.Combine(c, "API"))) return c; } catch { } }
+            return cands[cands.Count - 1];
+        }
+        public static readonly string LiveCaps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Fujitsu\iCube\FJIC4800.xml");
+        public static readonly string TemplateDir = Path.Combine(Base, "template");
+        public static readonly string StagingDir = Path.Combine(Base, "staging");
+        public static readonly string ConfigDir = Path.Combine(Base, "config");
+        public static readonly string LogDir = Path.Combine(Base, "logs");
+        public static readonly string SnapDir = Path.Combine(Base, "caps");
+        public static readonly string SavedDir = Path.Combine(SnapDir, "saved");   // 用户命名的能力快照（必须在 SnapDir 之后）
+        public static readonly string ConfigFile = Path.Combine(ConfigDir, "config.ini");
+        public static readonly string LogFile = Path.Combine(LogDir, "tool.log");
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetDllDirectory(string lpPathName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetCurrentDirectory(string lpPathName);
+
+        // ---- 把驱动设置窗口钉到固定位置/尺寸 ----
+        // 自动化点击是按 UIA 坐标算的，窗口一移动/缩放就会点到窗口外（曾点到任务栏）。
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")]
+        static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+
+        public const int DriverWinX = 0, DriverWinY = 0, DriverWinW = 760, DriverWinH = 1010;
+
+        // 找标题以 PaperStream IP (TWAIN) 开头的窗口（Qt 顶层窗口，类名不稳定，按标题找）
+        static IntPtr FindDriverWindow()
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, l) =>
+            {
+                var sb = new StringBuilder(512);
+                GetWindowText(h, sb, 512);
+                if (sb.ToString().StartsWith("PaperStream IP (TWAIN)")) { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        // 在驱动对话框出现后把它钉到固定位置（另起线程，因为主线程此时阻塞在原生调用里）
+        public static void PinDriverWindowAsync()
+        {
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < 120; i++)     // 最多等 24 秒
+                    {
+                        var h = FindDriverWindow();
+                        if (h != IntPtr.Zero)
+                        {
+                            Thread.Sleep(400);         // 等它把自己摆好，再覆盖
+                            SetWindowPos(h, IntPtr.Zero, DriverWinX, DriverWinY, DriverWinW, DriverWinH, 0x44);
+                            Log.W("[driver] 驱动窗口已钉到 " + DriverWinX + "," + DriverWinY + " 尺寸 " + DriverWinW + "x" + DriverWinH);
+                            return;
+                        }
+                        Thread.Sleep(200);
+                    }
+                    Log.W("[driver] 未找到驱动窗口，未能钉位置");
+                }
+                catch (Exception ex) { Log.W("[driver] 钉窗口失败：" + ex.Message); }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            try
+            {
+                foreach (var d in new[] { Base, TemplateDir, StagingDir, ConfigDir, LogDir, SnapDir, SavedDir })
+                    Directory.CreateDirectory(d);
+                try
+                {
+                    var fi = new FileInfo(LogFile);
+                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    {
+                        string bak = Path.Combine(LogDir, "tool.1.log");
+                        if (File.Exists(bak)) File.Delete(bak);
+                        File.Move(LogFile, bak);
+                    }
+                }
+                catch { }
+                if (!File.Exists(Path.Combine(TemplateDir, "base.ini")) || !File.Exists(Path.Combine(TemplateDir, "base.dsi")))
+                {
+                    MessageBox.Show("缺少模板文件：\n" + TemplateDir, "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                SetDllDirectory(ApiDir);
+                SetCurrentDirectory(AppDir);
+                var argv = Environment.GetCommandLineArgs();
+                if (argv.Length > 1 && argv[1] == "--selftest") { SelfTest.Run(argv.Length > 2 ? argv[2] : "scan"); return; }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("启动失败：\n" + ex.Message, "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+
+    static class Log
+    {
+        static readonly object gate = new object();
+        public static void W(string msg)
+        {
+            lock (gate)
+            {
+                try { File.AppendAllText(Program.LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine, Encoding.UTF8); }
+                catch { }
+            }
+        }
+    }
+
+    static class Caps
+    {
+        public static Dictionary<int, string> Read(string path)
+        {
+            var d = new Dictionary<int, string>();
+            if (!File.Exists(path)) return d;
+            var doc = new XmlDocument(); doc.Load(path);
+            var nodes = doc.SelectNodes("/Capabilities/capability");
+            if (nodes == null) return d;
+            foreach (XmlNode n in nodes)
+            {
+                var idn = n.SelectSingleNode("name");
+                int id; if (idn == null || !int.TryParse(idn.InnerText.Trim(), out id)) continue;
+                var ve = n.SelectSingleNode("value"); var we = n.SelectSingleNode("whole"); var ie = n.SelectSingleNode("item");
+                d[id] = ve != null ? ve.InnerText.Trim() : (we != null ? we.InnerText.Trim() : (ie != null ? "[..]" : ""));
+            }
+            return d;
+        }
+        // 把模板头（<version>/<scanner>）同步成驱动当前报告的版本与设备名。
+        // 驱动升级后模板不必手改：材质化时自动跟随，避免 .dsi 版本号与已装驱动不一致。
+        public static string SyncHeader(string dsi, string livePath, out string fromVer, out string toVer)
+        {
+            fromVer = toVer = null;
+            try
+            {
+                var mv = Regex.Match(dsi, @"<version>([^<]*)</version>");
+                if (mv.Success) fromVer = mv.Groups[1].Value.Trim();
+                if (!File.Exists(livePath)) { toVer = fromVer; return dsi; }
+                var doc = new XmlDocument(); doc.Load(livePath);
+                var vn = doc.SelectSingleNode("/Capabilities/version");
+                var sn = doc.SelectSingleNode("/Capabilities/scanner");
+                string ver = vn == null ? null : vn.InnerText.Trim();
+                string scn = sn == null ? null : sn.InnerText.Trim();
+                if (ver != null && Regex.IsMatch(ver, @"^\d+(\.\d+)+$"))
+                    dsi = Regex.Replace(dsi, @"<version>[^<]*</version>", "<version>" + ver + "</version>");
+                if (!string.IsNullOrEmpty(scn))
+                    dsi = Regex.Replace(dsi, @"<scanner>[^<]*</scanner>", "<scanner>" + scn.Replace("&", "&amp;").Replace("<", "&lt;") + "</scanner>");
+                var mv2 = Regex.Match(dsi, @"<version>([^<]*)</version>");
+                toVer = mv2.Success ? mv2.Groups[1].Value.Trim() : null;
+            }
+            catch { toVer = fromVer; }
+            return dsi;
+        }
+
+        // 把 live（驱动当前状态）合并进指定文件并写回
+        public static int MergeFile(string path, Dictionary<int, string> live, out List<string> changed)
+        {
+            changed = new List<string>();
+            var doc = new XmlDocument();
+            doc.PreserveWhitespace = true;
+            doc.Load(path);
+            var nodes = doc.SelectNodes("/Capabilities/capability");
+            int n2 = 0;
+            foreach (XmlNode n in nodes)
+            {
+                var idn = n.SelectSingleNode("name");
+                int id; if (idn == null || !int.TryParse(idn.InnerText.Trim(), out id)) continue;
+                string nv; if (!live.TryGetValue(id, out nv) || nv == "" || nv == "[..]") continue;
+                var ve = n.SelectSingleNode("value"); var we = n.SelectSingleNode("whole");
+                if (ve != null) { if (ve.InnerText.Trim() != nv) { changed.Add(id + ": " + ve.InnerText.Trim() + " -> " + nv); ve.InnerText = nv; n2++; } }
+                else if (we != null) { if (we.InnerText.Trim() != nv) { changed.Add(id + ": " + we.InnerText.Trim() + " -> " + nv); we.InnerText = nv; n2++; } }
+            }
+            return n2;
+        }
+    }
+
+    // 无界面自检：ScandTool.exe --selftest [scan|dialog]
+    static class SelfTest
+    {
+        public static void Run(string what)
+        {
+            var sb = new StringBuilder();
+            string sf = Path.Combine(Program.LogDir, "selftest.txt");
+            try { File.WriteAllText(sf, ""); } catch { }
+            Action<string> w = s =>
+            {
+                string line = DateTime.Now.ToString("HH:mm:ss") + "  " + s;
+                sb.AppendLine(line);
+                Log.W("[selftest] " + s);
+                try { File.AppendAllText(sf, line + Environment.NewLine, Encoding.UTF8); } catch { }
+            };
+            w("=== selftest start: " + what + " ===");
+            try
+            {
+                // 1. 生成 ScanTool 配置（200dpi -> staging）
+                string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
+                dsi = Regex.Replace(dsi, @"(<name>437[67]</name><containerType>\d+</containerType><valueType>\d+</valueType><whole>)\d+(</whole>)",
+                                    m => m.Groups[1].Value + "200" + m.Groups[2].Value);
+                File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".dsi"), dsi, new UTF8Encoding(false));
+                string ini = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.ini"), Encoding.GetEncoding(936));
+                ini = Regex.Replace(ini, @"(?m)^PROFILENAME=.*$", "PROFILENAME=" + Program.ProfileName);
+                ini = Regex.Replace(ini, @"(?m)^SCANCONTINUE=.*$", "SCANCONTINUE=0");
+                File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".ini"), ini, Encoding.GetEncoding(936));
+                w("profile materialized (200dpi)");
+
+                // 2. API
+                var s = new Scanner();
+                s.Init(); w("Init OK");
+                w("profiles: " + string.Join(", ", s.ListProfiles()));
+
+                // 3. 正确顺序：Load -> 枚举 -> 覆盖名字
+                s.LoadProfile(Program.ProfileName); w("Load OK");
+                w("ScannerName after load: [" + s.GetScannerNameRaw() + "]");
+                s.SetJPEGQuality(6); w("SetJPEGQuality(6) OK");
+                using (var f = new Form { Text = "selftest", Width = 200, Height = 100 })
+                {
+                    IntPtr h = f.Handle;
+                    w("owner handle = " + h);
+                    var list = s.ListScanners(h);
+                    w("scanners: " + (list == null ? "<null>" : string.Join(", ", list)));
+                    if (list == null || list.Length == 0) { w("RESULT: FAIL (no scanner)"); return; }
+                    s.SetScannerName(list[0]);
+                    w("ScannerName forced: [" + s.GetScannerNameRaw() + "]");
+
+                    if (what == "dialog")
+                    {
+                        w("opening driver dialog (blocks until closed) ...");
+                        s.ShowDriverDialog(h);
+                        w("RESULT: dialog closed normally");
+                    }
+                    else
+                    {
+                        w("RESULT: PASS (all pre-scan steps OK)");
+                    }
+                }
+            }
+            catch (Exception ex) { w("EXCEPTION: " + Scanner.Describe(ex)); }
+            finally
+            {
+                File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8);
+            }
+        }
+    }
+
+    class Scanner
+    {
+        Assembly asm; Type tBP, tScan; object bp, sc;
+        public void Init()
+        {
+            asm = Assembly.LoadFrom(Path.Combine(Program.ApiDir, "PFU.ScandAllPRO.dll"));
+            tBP = asm.GetType("PFU.ScandAllPRO.BatchProfile");
+            tScan = asm.GetType("PFU.ScandAllPRO.Scan");
+            tBP.GetMethod("Init", Type.EmptyTypes).Invoke(null, null);
+            bp = Activator.CreateInstance(tBP);
+            sc = Activator.CreateInstance(tScan);
+            Log.W("API 初始化完成，版本 " + (string)tBP.GetMethod("GetVersion", Type.EmptyTypes).Invoke(null, null));
+        }
+        public string[] ListProfiles() { return (string[])tBP.GetMethod("GetList").Invoke(bp, new object[] { (short)0 }); }
+        public void LoadProfile(string n) { tBP.GetMethod("Load").Invoke(bp, new object[] { n, (short)0 }); }
+        public string[] ListScanners(IntPtr h) { return (string[])tBP.GetMethod("GetScannerList").Invoke(bp, new object[] { h }); }
+        public void SetScannerName(string n) { tBP.GetProperty("ScannerName").SetValue(bp, n, null); }
+        public string GetScannerNameRaw() { try { return (string)tBP.GetProperty("ScannerName").GetValue(bp, null); } catch { return "<err>"; } }
+        public void SetJPEGQuality(int rate1to7)
+        {
+            var p = tBP.GetProperty("JPEGQuality"); if (p == null) return;
+            short v = (short)Math.Max(0, Math.Min(6, rate1to7 - 1));
+            object val = p.PropertyType.IsEnum ? Enum.ToObject(p.PropertyType, v) : Convert.ChangeType(v, p.PropertyType);
+            p.SetValue(bp, val, null);
+        }
+        public void Exit() { try { tBP.GetMethod("Exit", Type.EmptyTypes).Invoke(null, null); } catch { } }
+        public void ShowDriverDialog(IntPtr h) { tBP.GetMethod("ShowScannerSettingsDialog").Invoke(bp, new object[] { h }); }
+        public void BatchScan(string tmp, IntPtr h)
+        {
+            var m = tScan.GetMethods().First(x => x.Name == "BatchScan" && x.GetParameters().Length == 3);
+            m.Invoke(sc, new object[] { bp, tmp, h });
+        }
+        // 把常见错误码翻译成人话
+        public static string Hint(Exception ex)
+        {
+            try
+            {
+                while (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
+                var dc = ex.GetType().GetMethod("GetDetailCode");
+                string d = dc == null ? "" : Convert.ToString(dc.Invoke(ex, null));
+                if (d == "SA01016E") return "　→ 纸道里没有纸";
+                if (d == "SA01032E") return "　→ 扫描被取消：通常是纸道里没有纸，或扫描仪侧报错";
+                if (d == "SA01005Q") return "　→ 没有载入文档或扫描已结束";
+                if (d == "SA01020E") return "　→ 打不开扫描仪：确认已开机、且 ScandAll 没在占用";
+                if (d == "SA01066Q") return "　→ 卡纸，请清理后继续";
+            }
+            catch { }
+            return "";
+        }
+
+        public static string Describe(Exception ex)
+        {
+            while (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
+            var sb = new StringBuilder(ex.Message);
+            try
+            {
+                var ec = ex.GetType().GetMethod("GetErrorCode"); var dc = ex.GetType().GetMethod("GetDetailCode");
+                if (ec != null) { sb.Append("  [ECode=" + ec.Invoke(ex, null)); if (dc != null) sb.Append(" Detail=" + dc.Invoke(ex, null)); sb.Append("]"); }
+            }
+            catch { }
+            return sb.ToString();
+        }
+    }
+
+    class Cfg
+    {
+        Dictionary<string, string> kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public string Get(string k, string def = "") { string v; return kv.TryGetValue(k, out v) ? v : def; }
+        public void Set(string k, string v) { kv[k] = v; }
+        public int GetInt(string k, int def) { int n; return int.TryParse(Get(k), out n) ? n : def; }
+        public string Dump()
+        {
+            var sb = new StringBuilder();
+            foreach (var k in kv.Keys) sb.Append(k + "=" + kv[k] + "; ");
+            return sb.ToString();
+        }
+        public void Load()
+        {
+            try
+            {
+                if (!File.Exists(Program.ConfigFile)) return;
+                foreach (var line in File.ReadAllLines(Program.ConfigFile))
+                {
+                    if (line.TrimStart().StartsWith("#")) continue;
+                    int i = line.IndexOf('='); if (i <= 0) continue;
+                    kv[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
+                }
+            }
+            catch { }
+        }
+        public void Save()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                foreach (var k in kv.Keys) sb.AppendLine(k + "=" + kv[k]);
+                File.WriteAllText(Program.ConfigFile, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    // ---------------- 全局热键（Win32 RegisterHotKey） ----------------
+    static class HotkeyApi
+    {
+        public const int MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004, MOD_WIN = 0x0008, MOD_NOREPEAT = 0x4000;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        // 解析 "Ctrl+F1" / "PgDn" / "Pause" / "Alt+1" → 修饰键 + 虚拟键码
+        public static bool TryParse(string text, out uint mods, out uint vk)
+        {
+            mods = 0; vk = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            string[] parts = text.Split('+');
+            string last = parts[parts.Length - 1].Trim();
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                switch (parts[i].Trim().ToLowerInvariant())
+                {
+                    case "ctrl": case "control": mods |= MOD_CONTROL; break;
+                    case "alt": mods |= MOD_ALT; break;
+                    case "shift": mods |= MOD_SHIFT; break;
+                    case "win": mods |= MOD_WIN; break;
+                    default: return false;
+                }
+            }
+            if (last.Length == 0) return false;
+            string k = last, low = last.ToLowerInvariant();
+            if (low == "pgdn" || low == "pagedown" || low == "next") k = "PageDown";
+            else if (low == "pgup" || low == "pageup" || low == "prior") k = "PageUp";
+            else if (low == "esc") k = "Escape";
+            else if (low == "del") k = "Delete";
+            else if (low == "ins") k = "Insert";
+            else if (low == "space") k = "Space";
+            else if (low == "enter" || low == "return") k = "Return";
+            else if (low == "break") k = "Pause";
+            else if (k.Length == 1 && k[0] >= '0' && k[0] <= '9') k = "D" + k;
+            else if (k.Length == 1 && char.IsLetter(k[0])) k = k.ToUpperInvariant();
+            Keys parsed;
+            if (!Enum.TryParse(k, true, out parsed)) return false;
+            vk = (uint)parsed;
+            return vk != 0;
+        }
+    }
+
+    // ---------------- 驱动「要继续扫描…」等待框自动完成 ----------------
+    // 连续扫描时驱动会弹「要继续扫描，请在扫描仪上载入文档」的框，点「完成」才结束本批。
+    // 该框是 CustomLanguage.exe 画的 Qt 窗口，标题固定为 "PaperStream IP"，按钮文字 完成/确定。
+    // 只能按按钮文字区分：完成=续扫提示（自动点掉）；确定=错误提示（保留给用户看）。
+    static class DriverWait
+    {
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+
+        static Thread worker;
+        static volatile bool running;
+        static readonly Dictionary<IntPtr, DateTime> seen = new Dictionary<IntPtr, DateTime>();
+
+        public static volatile int WaitSeconds = 5;   // 0 = 不自动点；改这个字段即时生效（工作线程每轮都读）
+        public static Action<string> Report;        // 日志回调（切回 UI 线程）
+
+        public static List<IntPtr> FindDialogs()
+        {
+            var list = new List<IntPtr>();
+            EnumWindows((h, l) =>
+            {
+                if (!IsWindowVisible(h)) return true;
+                var sb = new StringBuilder(256);
+                GetWindowTextW(h, sb, 256);
+                if (sb.ToString() == "PaperStream IP" && IsWindowEnabled(h)) list.Add(h);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static void Start()
+        {
+            if (running) return;
+            running = true;
+            worker = new Thread(Loop);
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            Log.W("[waitdlg] 自动完成监听已启动，等待阈值 " + WaitSeconds + " 秒");
+        }
+
+        public static void Stop() { running = false; }
+
+        static void Loop()
+        {
+            while (running)
+            {
+                try { Tick(); }
+                catch (Exception ex) { Log.W("[waitdlg] 监听异常：" + ex.Message); }
+                Thread.Sleep(500);
+            }
+        }
+
+        static int tickCount = 0;
+        static int lastCount = -1;
+        static void Tick()
+        {
+            var now = FindDialogs();
+            tickCount++;
+            if (now.Count != lastCount) { lastCount = now.Count; Log.W("[waitdlg] 驱动提示窗口数=" + now.Count); }
+            foreach (var k in new List<IntPtr>(seen.Keys))
+                if (!now.Contains(k)) seen.Remove(k);
+
+            foreach (var h in now)
+            {
+                DateTime first;
+                if (!seen.TryGetValue(h, out first)) { seen[h] = DateTime.Now; continue; }
+                if (WaitSeconds <= 0) continue;
+                if ((DateTime.Now - first).TotalSeconds < WaitSeconds) continue;
+
+                // 只处理「完成」按钮（续扫提示）；错误框是「确定」，不动它
+                if (ClickButton(h, "完成"))
+                {
+                    seen.Remove(h);
+                    Log.W("[waitdlg] 已自动点「完成」，结束本批");
+                    if (Report != null) Report("驱动「要继续扫描」提示已自动完成（等待 " + WaitSeconds + " 秒无续纸），本批正常结束");
+                }
+            }
+        }
+
+        static bool ClickButton(IntPtr hwnd, string caption)
+        {
+            try
+            {
+                var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+                if (root == null) return false;
+                var cond = new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                    System.Windows.Automation.ControlType.Button);
+                var buttons = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+                foreach (System.Windows.Automation.AutomationElement b in buttons)
+                {
+                    if (b.Current.Name != caption || !b.Current.IsEnabled) continue;
+                    var inv = b.GetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern)
+                              as System.Windows.Automation.InvokePattern;
+                    if (inv != null) { inv.Invoke(); return true; }
+                }
+            }
+            catch (Exception ex) { Log.W("[waitdlg] 点击失败：" + ex.Message); }
+            return false;
+        }
+    }
+
+    class MainForm : Form
+    {
+        Cfg cfg = new Cfg();
+        TextBox txtVolume, txtOutRoot;
+        NumericUpDown numPage, numHighlight, numJpeg;
+        ComboBox cboDpi, cboWb, cboFeeder;
+        CheckBox chkMultiFeed, chkAutoClean, chkContinue;
+        CheckBox chkMarginFix, chkPadding, chkHole, chkBlank, chkAutoFinish;
+        NumericUpDown numPadMm, numBlankMm;
+        NumericUpDown numCropMm;          // 41000 边缘裁剪·边距（FIX32，mm）
+        Label lblCrop, lblCropHint;
+        NumericUpDown numAutoFinishSec;   // 续扫提示自动完成的等待秒数（AutoFinishWait）
+        Label lblAutoFinishSec;
+        ComboBox cboHoleFill, cboHoleMode;
+        ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
+        NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
+        Button btnScanner;
+        Label lblScanner;
+        Button btnScan, btnOpen, btnBrowse, btnDriver, btnClean, btnSnap;
+        Button btnWeak, btnMid, btnStrong, btnSoft, btnAuto;
+        Panel pnlAdv;
+        Label lblStatus;
+        Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
+        Label lblDrop, lblSmooth, lblSmoothHint;
+        Label lblHoleFill, lblHoleMode;
+        Label lblSnap, lblSnapHint;
+        ComboBox cboSnap;
+        Button btnLoadSnap, btnLoadFile;
+        bool loadingSnapshot;                  // 载入快照期间抑制各控件的即时保存
+        Label lblPadMm, lblPadHint, lblBlankMm;
+        HashSet<int> capSupport;            // 本机驱动报告的能力集；null = 未知（不做灰显）
+        string capProbeSource = "";
+        readonly List<string> capGated = new List<string>();
+        ToolTip tipHint = new ToolTip();
+        TextBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable;
+        Button btnHkToggle, btnHkApply;
+        Label lblHkState;
+        bool hkArmed;
+        const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005;
+        TextBox txtLog;
+        bool busy;
+        bool loading = true;
+        string lastSuggestKey = "";      // 上次推算页号时的 根目录|卷号
+        bool suppressPageEvent;          // 程序改页号时不当作"用户手改"
+        bool pageEditedByUser;           // 用户是否自己改过页号
+        bool lastAborted;
+        int lastSalvaged;
+        Scanner scanner = new Scanner();
+        bool apiReady;
+        const int DefaultStartPage = 100;
+        const int CollapsedWidth = 620;
+        const int ExpandedWidth = 1020;
+        const int ClientHeight = 820;
+        const int LeftPanelRight = 620;
+
+        public MainForm()
+        {
+            Text = "扫描控制台  —  fi-7460";
+            // 标题栏/任务栏图标跟 exe 内嵌图标保持一致（不设就退回 WinForms 那个彩色方块默认图标）
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch (Exception ex) { Log.W("[ui] 设置窗口图标失败：" + ex.Message); }
+            // 控件都是固定坐标布局，允许拖动改变大小只会留出一大片空白，所以把窗口尺寸锁死
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            ClientSize = new Size(ExpandedWidth, ClientHeight);
+            MinimumSize = new Size(ExpandedWidth, ClientHeight);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9F);
+
+            // ---------- 目标 ----------
+            var g1 = new GroupBox { Text = "目标", Left = 12, Top = 6, Width = 596, Height = 92 };
+            g1.Controls.Add(new Label { Text = "卷号", Left = 16, Top = 26, AutoSize = true });
+            txtVolume = new TextBox { Left = 58, Top = 22, Width = 100, MaxLength = 7 };
+            g1.Controls.Add(txtVolume);
+            g1.Controls.Add(new Label { Text = "起始页号", Left = 176, Top = 26, AutoSize = true });
+            numPage = new NumericUpDown { Left = 246, Top = 22, Width = 80, Maximum = 9999999, Minimum = 1 };
+            g1.Controls.Add(numPage);
+            g1.Controls.Add(new Label { Text = "输出根目录", Left = 16, Top = 60, AutoSize = true });
+            txtOutRoot = new TextBox { Left = 94, Top = 56, Width = 400 };
+            g1.Controls.Add(txtOutRoot);
+            btnBrowse = new Button { Text = "浏览…", Left = 500, Top = 54, Width = 80, Height = 26 };
+            btnBrowse.Click += (s, e) => BrowseRoot();
+            g1.Controls.Add(btnBrowse);
+            Controls.Add(g1);
+
+            // ---------- 扫描参数 ----------
+            var g2 = new GroupBox { Text = "扫描参数", Left = 12, Top = 100, Width = 596, Height = 96 };
+            lblDpi = new Label { Text = "DPI", Left = 14, Top = 26, AutoSize = true };
+            g2.Controls.Add(lblDpi);
+            cboDpi = new ComboBox { Left = 48, Top = 22, Width = 84, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboDpi.Items.AddRange(new object[] { "200", "300", "600", "1200" });
+            g2.Controls.Add(cboDpi);
+
+            lblJpeg = new Label { Text = "JPG 画质", Left = 150, Top = 26, AutoSize = true };
+            g2.Controls.Add(lblJpeg);
+            numJpeg = new NumericUpDown { Left = 216, Top = 22, Width = 52, Minimum = 1, Maximum = 7, Value = 7 };
+            g2.Controls.Add(numJpeg);
+
+            chkMultiFeed = new CheckBox { Text = "多页进纸检测", Left = 300, Top = 24, AutoSize = true };
+            g2.Controls.Add(chkMultiFeed);
+
+            // 进纸来源（4115 ICAP_DUPLEXENABLED + 32818：正面 0/0，背面 0/2，双面 1/0）
+            lblFeeder = new Label { Text = "进纸来源", Left = 14, Top = 60, AutoSize = true };
+            g2.Controls.Add(lblFeeder);
+            cboFeeder = new ComboBox { Left = 82, Top = 56, Width = 170, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboFeeder.Items.AddRange(new object[] { "正面（单面）", "背面", "双面" });
+            cboFeeder.SelectedIndexChanged += (s, e) => SaveCfg();
+            g2.Controls.Add(cboFeeder);
+            Controls.Add(g2);
+
+            // ---------- 漂白设定 ----------
+            var g3 = new GroupBox { Text = "漂白设定　·　清除颜色", Left = 12, Top = 202, Width = 596, Height = 138 };
+            btnWeak = new Button { Text = "弱 230", Left = 14, Top = 22, Width = 74, Height = 30 };
+            btnMid = new Button { Text = "中 215", Left = 92, Top = 22, Width = 74, Height = 30 };
+            btnStrong = new Button { Text = "强 200", Left = 170, Top = 22, Width = 74, Height = 30 };
+            btnSoft = new Button { Text = "柔和", Left = 248, Top = 22, Width = 74, Height = 30 };
+            btnAuto = new Button { Text = "自动", Left = 326, Top = 22, Width = 64, Height = 30 };
+            btnWeak.Click += (s, e) => SetMode(230);
+            btnMid.Click += (s, e) => SetMode(215);
+            btnStrong.Click += (s, e) => SetMode(200);
+            btnSoft.Click += (s, e) => SetSoft();
+            btnAuto.Click += (s, e) => SetMode(-1);
+            g3.Controls.Add(btnWeak); g3.Controls.Add(btnMid); g3.Controls.Add(btnStrong);
+            g3.Controls.Add(btnSoft); g3.Controls.Add(btnAuto);
+
+            // 常显的当前漂白读数（扫描进行中也能看到，避免调错档）
+            lblBleachNow = new Label
+            {
+                Text = "当前：",
+                Left = 400, Top = 58, Width = 184, Height = 24,
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(0, 90, 160)
+            };
+            g3.Controls.Add(lblBleachNow);
+
+            g3.Controls.Add(new Label { Text = "漂白值", Left = 14, Top = 66, AutoSize = true });
+            numHighlight = new NumericUpDown { Left = 68, Top = 62, Width = 58, Minimum = 0, Maximum = 255, Value = 215 };
+            numHighlight.ValueChanged += (s, e) => { if (loading) return; cfg.Set("AutoMode", "0"); cfg.Set("TonePreset", "5"); UpdateBleachNow(); SaveCfg(); };
+            g3.Controls.Add(numHighlight);
+
+            // 白平衡跟踪（驱动「清理」页 → ICAP 40995：0=禁用 1=启用 2=自动）
+            lblWb = new Label { Text = "白平衡跟踪", Left = 152, Top = 66, AutoSize = true };
+            g3.Controls.Add(lblWb);
+            cboWb = new ComboBox { Left = 230, Top = 62, Width = 72, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboWb.Items.AddRange(new object[] { "禁用", "启用", "自动" });
+            cboWb.SelectedIndexChanged += (s, e) => SaveCfg();
+            g3.Controls.Add(cboWb);
+
+            // 清除颜色（驱动「清理」页 → PFU 私有能力 40985：0=无 1=自动 2=白色）
+            // 名字与驱动界面一致：无(E) / 自动(A) / 白色(W)
+            lblDrop = new Label { Text = "清除颜色", Left = 14, Top = 104, AutoSize = true };
+            g3.Controls.Add(lblDrop);
+            cboDrop = new ComboBox { Left = 80, Top = 100, Width = 76, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboDrop.Items.AddRange(new object[] { "无", "自动", "白色" });
+            cboDrop.SelectedIndexChanged += (s, e) => { if (!loading) SaveCfg(); UpdateDropNow(); };
+            g3.Controls.Add(cboDrop);
+
+            // 光滑度（40960 = 自动时生效，41061 = 白色时生效；两者同写，避免驱动按模式各存一份时错位）
+            lblSmooth = new Label { Text = "光滑度", Left = 176, Top = 104, AutoSize = true };
+            g3.Controls.Add(lblSmooth);
+            numSmooth = new NumericUpDown { Left = 232, Top = 100, Width = 54, Minimum = -5, Maximum = 5, Value = -5 };
+            numSmooth.ValueChanged += (s, e) => { if (!loading) SaveCfg(); UpdateDropNow(); };
+            g3.Controls.Add(numSmooth);
+            lblSmoothHint = new Label { Text = "低 ←→ 高", Left = 292, Top = 104, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
+            g3.Controls.Add(lblSmoothHint);
+            Controls.Add(g3);
+
+            // ---------- 操作 ----------
+            btnScan = new Button { Text = "开 始 扫 描", Left = 12, Top = 348, Width = 190, Height = 46, Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold) };
+            btnScan.Click += BtnScan_Click;
+            Controls.Add(btnScan);
+            btnOpen = new Button { Text = "打开输出目录", Left = 208, Top = 348, Width = 100, Height = 46 };
+            btnOpen.Click += (s, e) => OpenFolder();
+            Controls.Add(btnOpen);
+            btnScanner = new Button { Text = "扫描仪…", Left = 314, Top = 348, Width = 96, Height = 46 };
+            btnScanner.Click += (s, e) => ChooseScanner();
+            Controls.Add(btnScanner);
+            btnDriver = new Button { Text = "PaperStream…", Left = 416, Top = 348, Width = 192, Height = 46 };
+            btnDriver.Click += BtnDriver_Click;
+            Controls.Add(btnDriver);
+
+            lblScanner = new Label { Text = "当前扫描仪：", Left = 416, Top = 400, Width = 200, Height = 18, AutoSize = false, AutoEllipsis = true, Font = new Font("Microsoft YaHei UI", 8.25F), ForeColor = Color.FromArgb(95, 95, 95) };
+            Controls.Add(lblScanner);
+            lblStatus = new Label { Text = "就绪", Left = 12, Top = 400, Width = 360, Height = 18, ForeColor = Color.DarkSlateBlue };
+            Controls.Add(lblStatus);
+
+            txtLog = new TextBox { Left = 12, Top = 420, Width = 596, Height = ClientHeight - 432, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
+            Controls.Add(txtLog);
+
+            // ---------- 右侧可展开面板 ----------
+            pnlAdv = new FlowLayoutPanel { Left = LeftPanelRight, Top = 6, Width = 380, Height = ClientHeight - 18, Visible = true,
+                                           FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
+            var p1 = new GroupBox { Text = "扫描流程", Width = 360, Height = 108, Margin = new Padding(0, 0, 0, 8) };
+            chkContinue = new CheckBox { Text = "连续扫描", Left = 14, Top = 20, AutoSize = true };
+            chkContinue.CheckedChanged += (s, e) => SaveCfg();
+            p1.Controls.Add(chkContinue);
+            chkAutoClean = new CheckBox { Text = "自动结束 ScandAll", Left = 14, Top = 46, AutoSize = true, Checked = true };
+            chkAutoClean.CheckedChanged += (s, e) => SaveCfg();
+            p1.Controls.Add(chkAutoClean);
+            chkAutoFinish = new CheckBox { Text = "续扫提示自动完成", Left = 14, Top = 76, AutoSize = true, Checked = true };
+            chkAutoFinish.CheckedChanged += (s, e) => { ApplyAutoFinish(); SaveCfg(); };
+            p1.Controls.Add(chkAutoFinish);
+            // 等待阈值（config.ini 的 AutoFinishWait）：改完立刻生效，不用重启
+            numAutoFinishSec = new NumericUpDown { Left = 150, Top = 72, Width = 56, Minimum = 0, Maximum = 120, Value = 5 };
+            numAutoFinishSec.ValueChanged += (s, e) => { ApplyAutoFinish(); SaveCfg(); };
+            p1.Controls.Add(numAutoFinishSec);
+            lblAutoFinishSec = new Label { Text = "秒（0=不自动点）", Left = 212, Top = 76, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
+            p1.Controls.Add(lblAutoFinishSec);
+            pnlAdv.Controls.Add(p1);
+
+            var p2 = new GroupBox { Text = "页边距", Width = 360, Height = 132, Margin = new Padding(0, 0, 0, 8) };
+            // 41024 = 边缘修复（0/1）
+            chkMarginFix = new CheckBox { Text = "边缘修复", Left = 14, Top = 22, AutoSize = true, Checked = true };
+            chkMarginFix.CheckedChanged += (s, e) => SaveCfg();
+            p2.Controls.Add(chkMarginFix);
+            // 40996 = 页边填补（0/1）
+            chkPadding = new CheckBox { Text = "页边填补", Left = 14, Top = 46, AutoSize = true, Checked = true };
+            chkPadding.CheckedChanged += (s, e) => SaveCfg();
+            p2.Controls.Add(chkPadding);
+            // 40998 = 填补区域四边幅度（FIX32 数组，0.1 = 1mm）
+            lblPadMm = new Label { Text = "填补幅度", Left = 14, Top = 74, AutoSize = true };
+            p2.Controls.Add(lblPadMm);
+            numPadMm = new NumericUpDown { Left = 84, Top = 70, Width = 56, Minimum = 0, Maximum = 10, DecimalPlaces = 1, Increment = 0.5M, Value = 1M };
+            numPadMm.ValueChanged += (s, e) => SaveCfg();
+            p2.Controls.Add(numPadMm);
+            lblPadHint = new Label { Text = "mm（四边相同）", Left = 144, Top = 74, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
+            p2.Controls.Add(lblPadHint);
+            // 41000 = 边缘裁剪·边距（FIX32，单位 mm；驱动「边缘裁剪」页 → 输出大小=边距 → 边距(R)）
+            lblCrop = new Label { Text = "裁切边距", Left = 14, Top = 102, AutoSize = true };
+            p2.Controls.Add(lblCrop);
+            numCropMm = new NumericUpDown { Left = 84, Top = 98, Width = 56, Minimum = 0M, Maximum = 5M, DecimalPlaces = 1, Increment = 0.5M, Value = 0M };
+            numCropMm.ValueChanged += (s, e) => SaveCfg();
+            p2.Controls.Add(numCropMm);
+            lblCropHint = new Label { Text = "mm（边缘裁剪用）", Left = 144, Top = 102, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) };
+            p2.Controls.Add(lblCropHint);
+            pnlAdv.Controls.Add(p2);
+
+            var p3 = new GroupBox { Text = "消除装订孔", Width = 360, Height = 100, Margin = new Padding(0, 0, 0, 8) };
+            // 33009 = 0 禁用 / 1 启用+白色填充 / 2 启用+背景色填充；41093 = 模式 0 标准 1 高级
+            chkHole = new CheckBox { Text = "启用", Left = 14, Top = 22, AutoSize = true, Checked = true };
+            chkHole.CheckedChanged += (s, e) => SaveCfg();
+            p3.Controls.Add(chkHole);
+            lblHoleFill = new Label { Text = "填充颜色", Left = 14, Top = 46, AutoSize = true };
+            p3.Controls.Add(lblHoleFill);
+            cboHoleFill = new ComboBox { Left = 104, Top = 42, Width = 108, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboHoleFill.Items.AddRange(new object[] { "白色", "背景色" });
+            cboHoleFill.SelectedIndexChanged += (s, e) => SaveCfg();
+            p3.Controls.Add(cboHoleFill);
+            lblHoleMode = new Label { Text = "模式", Left = 14, Top = 74, AutoSize = true };
+            p3.Controls.Add(lblHoleMode);
+            cboHoleMode = new ComboBox { Left = 104, Top = 70, Width = 108, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboHoleMode.Items.AddRange(new object[] { "标准", "高级" });
+            cboHoleMode.SelectedIndexChanged += (s, e) => SaveCfg();
+            p3.Controls.Add(cboHoleMode);
+            pnlAdv.Controls.Add(p3);
+
+            var pBlank = new GroupBox { Text = "空白页检测", Width = 360, Height = 76, Margin = new Padding(0, 0, 0, 8) };
+            // 4404：-2=禁用 -1=启用；41085：判定边距（整数毫米）
+            chkBlank = new CheckBox { Text = "跳过空白页", Left = 14, Top = 22, AutoSize = true, Checked = true };
+            chkBlank.CheckedChanged += (s, e) => SaveCfg();
+            pBlank.Controls.Add(chkBlank);
+            lblBlankMm = new Label { Text = "判定边距", Left = 14, Top = 48, AutoSize = true };
+            pBlank.Controls.Add(lblBlankMm);
+            numBlankMm = new NumericUpDown { Left = 84, Top = 44, Width = 56, Minimum = 0, Maximum = 30, Value = 4 };
+            numBlankMm.ValueChanged += (s, e) => SaveCfg();
+            pBlank.Controls.Add(numBlankMm);
+            pBlank.Controls.Add(new Label { Text = "mm", Left = 146, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
+            pnlAdv.Controls.Add(pBlank);
+
+            var p5 = new GroupBox { Text = "维护", Width = 360, Height = 110, Margin = new Padding(0, 0, 0, 8) };
+            btnClean = new Button { Text = "清理 ScandAll 进程", Left = 12, Top = 22, Width = 210, Height = 30 };
+            btnClean.Click += (s, e) => { CleanupProcesses(true); };
+            p5.Controls.Add(btnClean);
+            var btnDeep = new Button { Text = "深度复位", Left = 12, Top = 52, Width = 101, Height = 28 };
+            btnDeep.Name = "btnDeep";
+            btnDeep.Click += (s, e) => { if (MessageBox.Show("深度复位会结束驱动宿主进程并重建接口，正在扫描时会中断。继续？", "扫描工具", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) DeepReset(); };
+            p5.Controls.Add(btnDeep);
+            btnSnap = new Button { Text = "能力快照", Left = 121, Top = 52, Width = 101, Height = 28 };
+            btnSnap.Click += (s, e) => SaveSnapshotInteractive();
+            p5.Controls.Add(btnSnap);
+            p5.Controls.Add(new Label { Text = "驱动出问题时才用「深度复位」", Left = 12, Top = 90, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
+            pnlAdv.Controls.Add(p5);
+
+            // ---------- 热键（右下角：状态 + 全局键位设置） ----------
+            var p6 = new GroupBox { Text = "热键", Width = 360, Height = 196, Margin = new Padding(0, 0, 0, 8) };
+            lblHkState = new Label { Text = "全局热键：未启用", Left = 14, Top = 24, AutoSize = true };
+            p6.Controls.Add(lblHkState);
+            btnHkToggle = new Button { Text = "启用", Left = 222, Top = 20, Width = 96, Height = 26 };
+            btnHkToggle.Click += (s, e) => ApplyArm(!hkArmed);
+            p6.Controls.Add(btnHkToggle);
+
+            p6.Controls.Add(new Label { Text = "扫描", Left = 14, Top = 54, AutoSize = true });
+            txtHkScan = new TextBox { Left = 52, Top = 50, Width = 96 };
+            p6.Controls.Add(txtHkScan);
+            p6.Controls.Add(new Label { Text = "卷号", Left = 162, Top = 54, AutoSize = true });
+            txtHkVolume = new TextBox { Left = 200, Top = 50, Width = 96 };
+            p6.Controls.Add(txtHkVolume);
+
+            p6.Controls.Add(new Label { Text = "置顶", Left = 14, Top = 80, AutoSize = true });
+            txtHkFront = new TextBox { Left = 52, Top = 76, Width = 96 };
+            p6.Controls.Add(txtHkFront);
+            p6.Controls.Add(new Label { Text = "启用", Left = 162, Top = 80, AutoSize = true });
+            txtHkEnable = new TextBox { Left = 200, Top = 76, Width = 96 };
+            p6.Controls.Add(txtHkEnable);
+
+            p6.Controls.Add(new Label { Text = "禁用", Left = 14, Top = 106, AutoSize = true });
+            txtHkDisable = new TextBox { Left = 52, Top = 102, Width = 96 };
+            p6.Controls.Add(txtHkDisable);
+            btnHkApply = new Button { Text = "应用", Left = 200, Top = 100, Width = 96, Height = 26 };
+            btnHkApply.Click += (s, e) => ApplyHotkeySettings();
+            p6.Controls.Add(btnHkApply);
+            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n键位写法：PgDn / Pause / Ctrl+F1 / Alt+M");
+
+            // 载入设置：只用「能力快照」保存过的参数集
+            lblSnap = new Label { Text = "载入设置", Left = 14, Top = 138, AutoSize = true };
+            p6.Controls.Add(lblSnap);
+            cboSnap = new ComboBox { Left = 82, Top = 134, Width = 168, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboSnap.SelectedIndexChanged += (s, e) => { if (!loading && cboSnap.SelectedIndex > 0) LoadNamedSnapshot(cboSnap.SelectedItem.ToString()); };
+            p6.Controls.Add(cboSnap);
+            btnLoadSnap = new Button { Text = "载入", Left = 256, Top = 133, Width = 62, Height = 26 };
+            btnLoadSnap.Click += (s, e) =>
+            {
+                if (cboSnap.SelectedIndex <= 0) { AddLog("先在「载入设置」下拉里选一个快照。"); return; }
+                LoadNamedSnapshot(cboSnap.SelectedItem.ToString());
+            };
+            p6.Controls.Add(btnLoadSnap);
+            btnLoadFile = new Button { Text = "载入文件…", Left = 14, Top = 164, Width = 110, Height = 26 };
+            btnLoadFile.Click += (s, e) => LoadSnapshotFromFile();
+            p6.Controls.Add(btnLoadFile);
+            lblSnapHint = new Label { Text = "快照用「维护 → 能力快照」保存", Left = 132, Top = 169, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) };
+            p6.Controls.Add(lblSnapHint);
+            pnlAdv.Controls.Add(p6);
+            Controls.Add(pnlAdv);
+
+            // 给控件加 ASCII 自动化 ID，便于 UIAutomation 脚本测试（也方便以后写自动化）
+            btnScan.Name = "btnScan"; btnOpen.Name = "btnOpen"; btnBrowse.Name = "btnBrowse";
+            btnDriver.Name = "btnDriver"; btnClean.Name = "btnClean"; btnSnap.Name = "btnSnap";
+            btnWeak.Name = "btnWeak"; btnMid.Name = "btnMid"; btnStrong.Name = "btnStrong"; btnAuto.Name = "btnAuto";
+            btnDeep.Name = "btnDeep";
+            txtLog.Name = "txtLog"; txtVolume.Name = "txtVolume"; txtOutRoot.Name = "txtOutRoot";
+            numPage.Name = "numPage"; numHighlight.Name = "numHighlight"; numJpeg.Name = "numJpeg";
+            cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed"; chkAutoClean.Name = "chkAutoClean";
+            cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
+            cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth"; cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap";
+            chkMarginFix.Name = "chkMarginFix"; chkPadding.Name = "chkPadding"; numPadMm.Name = "numPadMm"; numCropMm.Name = "numCropMm";
+            chkHole.Name = "chkHole"; chkBlank.Name = "chkBlank"; chkAutoFinish.Name = "chkAutoFinish"; numBlankMm.Name = "numBlankMm"; numAutoFinishSec.Name = "numAutoFinishSec"; cboHoleFill.Name = "cboHoleFill"; cboHoleMode.Name = "cboHoleMode"; btnSoft.Name = "btnSoft"; pnlAdv.Name = "pnlAdv";
+
+            // 布局自检（递归：分组框/面板里的子控件也要检查是否越界）
+            CheckLayout();
+
+            cfg.Load();
+            txtVolume.Text = cfg.Get("Volume", "1804341");
+            txtOutRoot.Text = cfg.Get("OutRoot", @"E:\扫描专区");
+            numHighlight.Value = Math.Max(0, Math.Min(255, cfg.GetInt("Highlight", 215)));
+            numJpeg.Value = Math.Max(1, Math.Min(7, cfg.GetInt("JpegQuality", 7)));
+            string dpi = cfg.Get("Dpi", "200");
+            if (!cboDpi.Items.Contains(dpi)) dpi = "200";
+            cboDpi.SelectedItem = dpi;
+            chkMultiFeed.Checked = cfg.Get("MultiFeed", "0") == "1";
+            chkContinue.Checked = cfg.Get("Continue", "0") == "1";
+            chkAutoClean.Checked = cfg.Get("AutoClean", "1") == "1";
+            cboWb.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("WbFollower", 0)));
+            cboDrop.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("DropColor", 0)));
+            numSmooth.Value = Math.Max(-5M, Math.Min(5M, cfg.GetInt("Smoothness", -5)));
+            cboFeeder.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("Feeder", 2)));
+            chkMarginFix.Checked = cfg.Get("MarginFix", "1") == "1";
+            chkPadding.Checked = cfg.Get("Padding", "1") == "1";
+            numPadMm.Value = Math.Max(0M, Math.Min(10M, (decimal)cfg.GetInt("PadMm10", 10) / 10M));
+            numCropMm.Value = Math.Max(0M, Math.Min(5M, (decimal)cfg.GetInt("CropMm10", 0) / 10M));
+            chkHole.Checked = cfg.GetInt("Hole", 1) > 0;
+            cboHoleFill.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("HoleFill", 0)));
+            cboHoleMode.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("HoleMode", 0)));
+            chkBlank.Checked = cfg.Get("Blank", "1") == "1";
+            chkAutoFinish.Checked = cfg.Get("AutoFinish", "1") == "1";
+            numAutoFinishSec.Value = Math.Max(0M, Math.Min(120M, cfg.GetInt("AutoFinishWait", 5)));
+            numBlankMm.Value = Math.Max(0M, Math.Min(30M, cfg.GetInt("BlankMm", 4)));
+            if (cfg.Get("AutoMode", "0") == "1") SetMode(-1, false);
+            else if (cfg.GetInt("TonePreset", 5) == 1) SetSoft(false);
+            else lblStatus.Text = "手动漂白 " + (int)numHighlight.Value;
+            UpdateBleachNow();
+            UpdateDropNow();
+
+            txtVolume.Leave += (s, e) => { SuggestPageStart(); SaveCfg(); };
+            txtOutRoot.Leave += (s, e) => { SuggestPageStart(); SaveCfg(); };
+            numPage.ValueChanged += (s, e) => { if (!suppressPageEvent) pageEditedByUser = true; SaveCfg(); };
+            numJpeg.ValueChanged += (s, e) => SaveCfg();
+            cboDpi.SelectedIndexChanged += (s, e) => SaveCfg();
+            chkMultiFeed.CheckedChanged += (s, e) => SaveCfg();
+            chkContinue.CheckedChanged += (s, e) => SaveCfg();
+            chkAutoClean.CheckedChanged += (s, e) => SaveCfg();
+            Shown += MainForm_Shown;
+            FormClosing += (s, e) => { DriverWait.Stop(); SaveCfg(); UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); };
+            loading = false;
+        }
+
+        void SetMode(int highlight, bool save = true)
+        {
+            if (highlight < 0)
+            {
+                cfg.Set("AutoMode", "1");
+                lblStatus.Text = "自动（不覆盖漂白值，沿用驱动侧设定）"; UpdateBleachNow();
+                if (save) AddLog("已切到「自动」模式：不再覆盖漂白值，沿用驱动侧设定");
+            }
+            else
+            {
+                cfg.Set("AutoMode", "0");
+                cfg.Set("TonePreset", "5");   // 41021=5 = 普通色调曲线（与历史设置槽一致）
+                numHighlight.Value = highlight;
+                lblStatus.Text = "手动漂白 " + highlight; UpdateBleachNow();
+                if (save) AddLog("漂白 = " + highlight + "（手动，色调预设=普通）");
+            }
+            if (save) SaveCfg();
+        }
+
+        // 刷新「当前：…」读数（组内常显）
+        void UpdateBleachNow()
+        {
+            try
+            {
+                if (lblBleachNow == null) return;
+                int preset = cfg.GetInt("TonePreset", 5);
+                string text;
+                if (AutoMode) text = "当前：自动（不覆盖漂白）";
+                else if (preset == 1) text = "当前：柔和（不吃漂白）";
+                else text = "当前：自定义　漂白 " + (int)numHighlight.Value;   // 只有自定义模式漂白才生效
+                lblBleachNow.Text = text;
+                Log.W("[ui] 当前漂白读数：" + text);
+            }
+            catch { }
+        }
+
+        // 光滑度只在「自动 / 白色」下起作用；选「无」时驱动会忽略它，提示行里写清楚免得调了以为有用
+        void UpdateDropNow()
+        {
+            try
+            {
+                if (lblSmoothHint == null || cboDrop == null) return;
+                int drop = Math.Max(0, cboDrop.SelectedIndex);
+                lblSmoothHint.Text = drop == 0 ? "低 ←→ 高　（选自动/白色才生效）" : "低 ←→ 高";
+            }
+            catch { }
+        }
+
+        // 柔和：色调调节预设 = 柔和（4352=0，41021=1），不覆盖漂白值
+        void SetSoft(bool save = true)
+        {
+            cfg.Set("AutoMode", "0");
+            cfg.Set("TonePreset", "1");
+            lblStatus.Text = "柔和（色调预设=柔和，不改漂白值）"; UpdateBleachNow();
+            if (save) { AddLog("已切到「柔和」：色调预设=柔和（41021=1），漂白值不覆盖"); SaveCfg(); }
+        }
+
+        // ---------- 能力探测与灰显 ----------
+        // 目的：老驱动/别的机型缺某些能力时，把对应控件灰掉，避免"能调但没效果"
+        void LoadCapProbe()
+        {
+            capSupport = null; capProbeSource = "";
+            var files = new List<string>();
+            try
+            {
+                string over = cfg.Get("CapProbePath", "");
+                if (!string.IsNullOrEmpty(over)) files.Add(over);
+                files.Add(Program.LiveCaps);
+                string fts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                                          @"Fujitsu\iCube\FTS");
+                if (Directory.Exists(fts))
+                {
+                    // 优先用驱动的默认槽（001 = fi-默认），它代表这台机器驱动支持的完整能力集；
+                    // 其它槽可能是"防漏专用"之类改过的配置，能力集不一定完整
+                    string s1 = Path.Combine(fts, "FTS_EX000001.xml");
+                    if (File.Exists(s1)) files.Add(s1);
+                    files.AddRange(Directory.GetFiles(fts, "FTS_EX*.xml")
+                                            .OrderByDescending(f => File.GetLastWriteTime(f)).Take(3));
+                }
+            }
+            catch (Exception ex) { Log.W("[cap] 收集探测源失败：" + ex.Message); }
+
+            foreach (var f in files)
+            {
+                var set = TryReadCapIds(f);
+                if (set != null) { capSupport = set; capProbeSource = f; break; }
+            }
+            Log.W("[cap] 能力探测：" + (capSupport == null
+                    ? "未知（不做灰显）"
+                    : capSupport.Count + " 项，来源 " + capProbeSource));
+        }
+
+        static HashSet<int> TryReadCapIds(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                var set = new HashSet<int>();
+                foreach (Match m in Regex.Matches(File.ReadAllText(path), @"<name>(\d+)</name>"))
+                {
+                    int id; if (int.TryParse(m.Groups[1].Value, out id)) set.Add(id);
+                }
+                return set.Count >= 20 ? set : null;   // 太少说明不是能力快照
+            }
+            catch { return null; }
+        }
+
+        void ApplyCapabilityGating()
+        {
+            try
+            {
+                capGated.Clear();
+                bool known = capSupport != null;
+                Func<int[], bool> any = ids => !known || ids.Any(i => capSupport.Contains(i));
+                // name 只给"功能名"用（同一功能的多个控件传同一个名字，日志里只报一次）；给 null 表示纯装饰性标签
+                Action<Control, int[], string> gate = (c, ids, name) =>
+                {
+                    if (c == null) return;
+                    bool ok = any(ids);
+                    c.Enabled = ok;
+                    if (!ok && name != null && capGated.IndexOf(name) < 0) capGated.Add(name);
+                };
+
+                gate(chkMultiFeed, new[] { 32817 }, "多页进纸检测");
+                gate(lblWb, new[] { 40995 }, null); gate(cboWb, new[] { 40995 }, "白平衡跟踪");
+                gate(lblDrop, new[] { 40985 }, null); gate(cboDrop, new[] { 40985 }, "清除颜色");
+                gate(lblSmooth, new[] { 40960, 41061 }, null);
+                gate(numSmooth, new[] { 40960, 41061 }, "光滑度");
+                gate(lblSmoothHint, new[] { 40960, 41061 }, null);
+                gate(lblFeeder, new[] { 4115, 32818 }, null); gate(cboFeeder, new[] { 4115, 32818 }, "进纸来源");
+                gate(chkMarginFix, new[] { 41024 }, "边缘修复");
+                gate(chkPadding, new[] { 40996 }, "页边填补");
+                gate(lblPadMm, new[] { 40998 }, null); gate(numPadMm, new[] { 40998 }, "填补幅度");
+                gate(lblPadHint, new[] { 40998 }, null);
+                gate(lblCrop, new[] { 41000 }, null); gate(numCropMm, new[] { 41000 }, "裁切边距");
+                gate(lblCropHint, new[] { 41000 }, null);
+                gate(chkHole, new[] { 33009 }, "消除装订孔");
+                gate(lblHoleFill, new[] { 33009 }, null); gate(cboHoleFill, new[] { 33009 }, null);
+                gate(lblHoleMode, new[] { 41093 }, null); gate(cboHoleMode, new[] { 41093 }, "装订孔模式");
+                gate(chkBlank, new[] { 4404 }, "跳过空白页");
+                gate(lblBlankMm, new[] { 41085 }, null); gate(numBlankMm, new[] { 41085 }, "空白页判定边距");
+                gate(chkContinue, new[] { 41044 }, "连续扫描");
+                gate(btnWeak, new[] { 4362 }, null); gate(btnMid, new[] { 4362 }, null);
+                gate(btnStrong, new[] { 4362 }, null); gate(numHighlight, new[] { 4362 }, "漂白");
+                gate(btnSoft, new[] { 41021 }, "柔和预设"); gate(btnAuto, new[] { 4352 }, "色调自动");
+                gate(cboDpi, new[] { 4376 }, "DPI");
+
+                if (!known) return;
+                if (capGated.Count > 0)
+                {
+                    AddLog("⚠ 本机驱动缺少 " + capGated.Count + " 项能力，已灰显不可调：" + string.Join("、", capGated.ToArray()));
+                    Log.W("[cap] 已灰显：" + string.Join(" | ", capGated.ToArray()) + "（来源 " + capProbeSource + "）");
+                }
+                else Log.W("[cap] 全部功能可用（探测 " + capSupport.Count + " 项，来源 " + capProbeSource + "）");
+            }
+            catch (Exception ex) { Log.W("[cap] 灰显失败：" + ex.Message); }
+        }
+
+        // 递归检查控件是否超出窗口/父容器
+        void CheckLayout()
+        {
+            CheckLayoutIn(this, ClientSize);
+        }
+
+        void CheckLayoutIn(Control parent, Size limit)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                if (c.Visible && (c.Bottom > limit.Height || c.Right > limit.Width))
+                    Log.W("[layout] 控件超出容器: " + c.GetType().Name + " [" + c.Text + "] bounds=" + c.Bounds +
+                          " 容器=" + limit + " 父=" + parent.GetType().Name);
+                if (c.Controls.Count > 0) CheckLayoutIn(c, c.Size);
+            }
+        }
+
+        void MainForm_Shown(object sender, EventArgs e)
+        {
+            AddLog("工具目录：" + Program.Base + "　版本 " + Program.ToolVersion);
+            LoadCapProbe();
+            ApplyCapabilityGating();
+            try
+            {
+                scanner.Init(); apiReady = true;
+                AddLog("ScandAll 配置：" + string.Join(", ", scanner.ListProfiles()));
+                SuggestPageStart();
+                CheckScanners(true);
+            }
+            catch (Exception ex) { apiReady = false; AddLog("API 初始化失败：" + Scanner.Describe(ex)); }
+            if (Process.GetProcessesByName("ScandAllPro").Length > 0) AddLog("⚠ ScandAll PRO 正在运行 —— 点扫描/设置时会自动结束它（可在下方取消勾选）。");
+            AddLog("参数映射：色调自动=4352，色调预设=41021（5普通/1柔和），多页进纸=32817，白平衡跟踪=40995，清除颜色=40985，光滑度=40960(自动)+41061(白色)，进纸来源=4115+32818（可在 config.ini 调整）");
+            AddLog("[cfg] 读入: " + cfg.Dump());
+            AddLog("[cfg] 控件: JPG=" + (int)numJpeg.Value + " DPI=" + (cboDpi.SelectedItem ?? "<null>") + " 多页=" + chkMultiFeed.Checked + " 连续=" + chkContinue.Checked + " 自动=" + AutoMode + " 预设=" + cfg.GetInt("TonePreset", 5) + " 漂白=" + (int)numHighlight.Value + " 白平衡=" + (cboWb.SelectedItem ?? "<null>") + " 清除颜色=" + (cboDrop.SelectedItem ?? "<null>") + "/光滑度" + (int)numSmooth.Value + " 右侧面板=" + (pnlAdv.Visible ? "展开" : "收起") + " 卷号=" + txtVolume.Text + " 页号=" + (int)numPage.Value);
+            HotkeyInit();
+            ApplyAutoFinish();
+            RefreshSnapList();
+        }
+
+        void SaveCfg()
+        {
+            cfg.Set("Volume", txtVolume.Text.Trim());
+            cfg.Set("OutRoot", txtOutRoot.Text.Trim());
+            cfg.Set("Page", ((int)numPage.Value).ToString());
+            cfg.Set("Highlight", ((int)numHighlight.Value).ToString());
+            cfg.Set("JpegQuality", ((int)numJpeg.Value).ToString());
+            cfg.Set("Dpi", (string)cboDpi.SelectedItem ?? "200");
+            cfg.Set("MultiFeed", chkMultiFeed.Checked ? "1" : "0");
+            cfg.Set("Continue", chkContinue.Checked ? "1" : "0");
+            cfg.Set("WbFollower", Math.Max(0, cboWb.SelectedIndex).ToString());
+            cfg.Set("DropColor", Math.Max(0, cboDrop.SelectedIndex).ToString());
+            cfg.Set("Smoothness", ((int)numSmooth.Value).ToString());
+            cfg.Set("Feeder", Math.Max(0, cboFeeder.SelectedIndex).ToString());
+            cfg.Set("MarginFix", chkMarginFix.Checked ? "1" : "0");
+            cfg.Set("Padding", chkPadding.Checked ? "1" : "0");
+            cfg.Set("PadMm10", ((int)Math.Round(numPadMm.Value * 10M)).ToString());
+            cfg.Set("CropMm10", ((int)Math.Round(numCropMm.Value * 10M)).ToString());
+            cfg.Set("Hole", chkHole.Checked ? "1" : "0");
+            cfg.Set("HoleFill", Math.Max(0, cboHoleFill.SelectedIndex).ToString());
+            cfg.Set("HoleMode", Math.Max(0, cboHoleMode.SelectedIndex).ToString());
+            cfg.Set("Blank", chkBlank.Checked ? "1" : "0");
+            cfg.Set("AutoFinish", chkAutoFinish.Checked ? "1" : "0");
+            cfg.Set("AutoFinishWait", ((int)numAutoFinishSec.Value).ToString());
+            cfg.Set("BlankMm", ((int)numBlankMm.Value).ToString());
+
+            cfg.Set("AutoClean", chkAutoClean.Checked ? "1" : "0");
+            cfg.Save();
+        }
+
+        string RootDir { get { var r = txtOutRoot.Text.Trim(); return r.Length == 0 ? @"E:\扫描专区" : r; } }
+        string VolumeDir { get { return Path.Combine(RootDir, txtVolume.Text.Trim()); } }
+        bool AutoMode { get { return cfg.Get("AutoMode", "0") == "1"; } }
+        int Dpi { get { int n; return int.TryParse((string)cboDpi.SelectedItem, out n) ? n : 200; } }
+
+        void BrowseRoot()
+        {
+            using (var d = new FolderBrowserDialog())
+            {
+                d.Description = "选择扫描件输出根目录（卷号子目录会自动创建）";
+                d.SelectedPath = RootDir;
+                if (d.ShowDialog(this) == DialogResult.OK) { txtOutRoot.Text = d.SelectedPath; SuggestPageStart(); SaveCfg(); }
+            }
+        }
+
+        // 启动时检查一下当前配置的扫描仪是否还在，并刷新提示行
+        void CheckScanners(bool log)
+        {
+            try
+            {
+                var list = scanner.ListScanners(Handle);
+                if (list == null || list.Length == 0)
+                {
+                    if (log) AddLog("没有检测到扫描仪（请确认已开机、ScandAll 未占用）。");
+                    return;
+                }
+                string saved = cfg.Get("Scanner", "");
+                if (log) AddLog("可用扫描仪（" + list.Length + "）：" + string.Join(" | ", list));
+                if (!string.IsNullOrEmpty(saved) && !list.Contains(saved) && log)
+                    AddLog("  注意：配置里的「" + saved + "」不在列表里，扫描时会自动改用列表第一台（可点「扫描仪…」重选）。");
+                UpdateInfo();
+            }
+            catch (Exception ex) { if (log) AddLog("枚举扫描仪失败：" + Scanner.Describe(ex)); }
+        }
+
+        void UpdateInfo()
+        {
+            string s = cfg.Get("Scanner", "");
+            if (string.IsNullOrEmpty(s)) s = "(未选择)";
+            if (lblScanner != null) lblScanner.Text = "当前扫描仪：" + s;
+        }
+
+        // 「扫描仪…」按钮：弹窗选择
+        void ChooseScanner()
+        {
+            string[] list;
+            try { list = scanner.ListScanners(Handle); }
+            catch (Exception ex) { AddLog("枚举扫描仪失败：" + Scanner.Describe(ex)); return; }
+            if (list == null || list.Length == 0)
+            {
+                MessageBox.Show("没有检测到扫描仪。\n请确认扫描仪已开机，且 ScandAll PRO 未占用。", "选择扫描仪",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            using (var dlg = new Form
+            {
+                Text = "选择扫描仪",
+                ClientSize = new Size(430, 210),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false,
+                Font = this.Font
+            })
+            {
+                var lb = new ListBox { Left = 12, Top = 12, Width = 406, Height = 130 };
+                foreach (var s in list) lb.Items.Add(s);
+                string saved = cfg.Get("Scanner", "");
+                int idx = string.IsNullOrEmpty(saved) ? -1 : lb.Items.IndexOf(saved);
+                lb.SelectedIndex = idx >= 0 ? idx : 0;
+                var ok = new Button { Text = "确定", Left = 246, Top = 156, Width = 84, Height = 30, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "取消", Left = 334, Top = 156, Width = 84, Height = 30, DialogResult = DialogResult.Cancel };
+                dlg.Controls.Add(lb); dlg.Controls.Add(ok); dlg.Controls.Add(cancel);
+                dlg.AcceptButton = ok; dlg.CancelButton = cancel;
+                if (dlg.ShowDialog(this) == DialogResult.OK && lb.SelectedItem != null)
+                {
+                    string pick = lb.SelectedItem.ToString();
+                    cfg.Set("Scanner", pick);
+                    SaveCfg();
+                    UpdateInfo();
+                    AddLog("已选择扫描仪：" + pick);
+                }
+            }
+        }
+        void SuggestPageStart()
+        {
+            string v = txtVolume.Text.Trim();
+            if (!Regex.IsMatch(v, @"^\d{7}$")) return;
+            string dir = Path.Combine(RootDir, v);
+            int next = DefaultStartPage, count = 0, max = 0;
+            if (Directory.Exists(dir))
+            {
+                foreach (var f in Directory.GetFiles(dir))
+                {
+                    var m = Regex.Match(Path.GetFileNameWithoutExtension(f), @"^\d{7}-(\d+)$");
+                    int n;
+                    if (!m.Success || !int.TryParse(m.Groups[1].Value, out n)) continue;
+                    count++; if (n > max) max = n;
+                }
+                if (count > 0) next = max + 1;
+                AddLog(count > 0
+                    ? "「" + v + "」已有 " + count + " 张（最大页号 " + max + "），下一张从 " + next + " 开始"
+                    : "「" + v + "」还没有扫描件，页号从 " + next + " 开始");
+            }
+            else AddLog("「" + v + "」目录不存在，扫描时自动创建，页号从 " + next + " 开始");
+            suppressPageEvent = true;
+            numPage.Value = next;
+            suppressPageEvent = false;
+            pageEditedByUser = false;
+            lastSuggestKey = RootDir + "|" + v;
+        }
+
+        // ---------- 进程清理 ----------
+        int CleanupProcesses(bool verbose)
+        {
+            int n = 0;
+            // 只结束上层应用；绝不碰 FJTWMKIC（它是 DS 宿主，杀了会让当前 API 实例失效）
+            foreach (var name in new[] { "ScandAllPro", "ScandAllPDFProc" })
+            {
+                foreach (var p in Process.GetProcessesByName(name))
+                {
+                    try { p.Kill(); n++; if (verbose) AddLog("已结束 " + name + " (PID " + p.Id + ")"); }
+                    catch (Exception ex) { if (verbose) AddLog("结束 " + name + " 失败：" + ex.Message); }
+                }
+            }
+            if (n > 0) Thread.Sleep(900);
+            else if (verbose) AddLog("没有需要结束的进程。");
+            return n;
+        }
+
+        // 深度复位：连 DS 宿主一起清掉，然后重建 API 实例（仅在普通流程反复失败时用）
+        void DeepReset()
+        {
+            AddLog("执行深度复位…");
+            CleanupProcesses(true);
+            foreach (var name in new[] { "FJTWMKIC", "wiawow64" })
+                foreach (var p in Process.GetProcessesByName(name))
+                    try { p.Kill(); AddLog("已结束 " + name + " (PID " + p.Id + ")"); } catch { }
+            Thread.Sleep(1200);
+            try { scanner.Exit(); } catch { }
+            Thread.Sleep(400);
+            scanner = new Scanner();
+            scanner.Init();
+            apiReady = true;
+            AddLog("深度复位完成，API 已重建。");
+        }
+
+        // ---------- 扫描 ----------
+        void BtnScan_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            string vol = txtVolume.Text.Trim();
+            if (!Regex.IsMatch(vol, @"^\d{7}$"))
+            {
+                MessageBox.Show("卷号必须是 7 位数字。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtVolume.Focus(); return;
+            }
+            // 用热键改了卷号但焦点还在输入框里时，Leave 不会触发，页号会沿用旧卷的；
+            // 这里补一次：卷号/根目录变了且用户没手改页号，就重新按新目录推算。
+            string key = RootDir + "|" + vol;
+            if (key != lastSuggestKey && !pageEditedByUser) SuggestPageStart();
+            if (!apiReady) { MessageBox.Show("扫描接口未就绪，请看日志。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            if (chkAutoClean.Checked) CleanupProcesses(true);
+            else if (Process.GetProcessesByName("ScandAllPro").Length > 0)
+            {
+                MessageBox.Show("ScandAll PRO 正在运行。请关闭它，或勾选「自动结束 ScandAll 相关进程」。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            busy = true; btnScan.Enabled = false; lblStatus.Text = "扫描中…";
+            int hl = (int)numHighlight.Value, start = (int)numPage.Value, jq = (int)numJpeg.Value, dpi = Dpi;
+            bool mf = chkMultiFeed.Checked && chkMultiFeed.Enabled, auto = AutoMode;
+            AddLog("—— 开始：卷号 " + vol + "，页号 " + start + " 起，" + (auto ? "漂白=自动" : "漂白=" + hl) + "，DPI=" + dpi + "，JPG 画质 " + jq + (mf ? "，多页进纸检测 开" : "") + " ——");
+            // 原生 CreateScanWindow 只在主线程 + 主线程创建的窗口上稳定工作，故在 UI 线程直接执行
+            var owner = new Form { Text = "ScanOwner", Width = 240, Height = 120 };
+            IntPtr h = owner.Handle;
+            try
+            {
+                lblStatus.Text = "扫描中…";
+                Application.DoEvents();
+                try { DoScanCore(h, vol, start, hl, jq, dpi, mf, auto); }
+                catch (Exception ex) { AddLog("出错：" + Scanner.Describe(ex)); lblStatus.Text = "出错"; }
+                if (lastAborted)
+                    AddLog("扫描中断，已归档的页面见上；要继续请再点「开始扫描」。");
+            }
+            finally
+            {
+                try { owner.Dispose(); } catch { }
+                btnScan.Enabled = true; busy = false; SaveCfg();
+            }
+        }
+
+        // 线程体：建窗体并跑消息泵（原生 CreateScanWindow 需要同线程的窗口 + 消息循环）
+        void DoScan(string vol, int startPage, int hl, int jq, int dpi, bool multifeed, bool auto, IntPtr unused)
+        {
+            Form owner = null;
+            try
+            {
+                owner = MakeWorkerForm("ScanWorker");
+                owner.Shown += (ss, ee) =>
+                {
+                    try { DoScanCore(owner.Handle, vol, startPage, hl, jq, dpi, multifeed, auto); }
+                    catch (Exception ex) { Ui(() => AddLog("出错：" + Scanner.Describe(ex))); }
+                    finally { try { owner.BeginInvoke((Action)(() => owner.Close())); } catch { } }
+                };
+                Application.Run(owner);
+            }
+            catch (Exception ex) { Ui(() => AddLog("出错：" + Scanner.Describe(ex))); }
+            finally
+            {
+                if (owner != null) { try { owner.Dispose(); } catch { } }
+                Ui(() => { btnScan.Enabled = true; busy = false; SaveCfg(); });
+            }
+        }
+
+        static Form MakeWorkerForm(string title)
+        {
+            return new Form
+            {
+                Text = title,
+                Width = 320,
+                Height = 160,
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.Manual,
+                Location = new Point(-32000, -32000),
+                FormBorderStyle = FormBorderStyle.FixedToolWindow
+            };
+        }
+
+        void DoScanCore(IntPtr hwndOwner, string vol, int startPage, int hl, int jq, int dpi, bool multifeed, bool auto)
+        {
+            // 暂存区里如果还有上次残留的图片，说明上次归档没走完，不能直接删——挪到恢复目录留证
+            if (!Directory.Exists(Program.StagingDir)) Directory.CreateDirectory(Program.StagingDir);
+            var leftover = Directory.GetFiles(Program.StagingDir)
+                .Where(f => Regex.IsMatch(Path.GetExtension(f), @"\.(jpe?g|tif?f|png|bmp)$", RegexOptions.IgnoreCase))
+                .ToList();
+            if (leftover.Count > 0)
+            {
+                string rescue = Path.Combine(Program.Base, "staging-recover",
+                                             DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                try
+                {
+                    Directory.CreateDirectory(rescue);
+                    foreach (var f in leftover) File.Move(f, Path.Combine(rescue, Path.GetFileName(f)));
+                    Ui(() => AddLog("⚠ 暂存区里有上次残留的 " + leftover.Count + " 张图，已移到 " + rescue + "（没有删除）"));
+                }
+                catch (Exception ex)
+                {
+                    Ui(() => AddLog("⚠ 暂存区残留文件转移失败：" + ex.Message + "　这些文件将被保留在原处"));
+                }
+            }
+            // 只清非图片文件（INDEX.TXT 之类）；图片要么已经转移走，要么因为转移失败要留着
+            foreach (var f in Directory.GetFiles(Program.StagingDir))
+                if (!Regex.IsMatch(Path.GetExtension(f), @"\.(jpe?g|tif?f|png|bmp)$", RegexOptions.IgnoreCase))
+                    try { File.Delete(f); } catch { }
+
+            Ui(() => AddLog("[1] 生成专用配置（漂白 " + (auto ? "自动" : hl.ToString()) + "，DPI " + dpi + "）"));
+            MaterializeProfile(hl, dpi, multifeed, auto, chkContinue.Checked, jq);
+            Ui(() => AddLog("[2] 载入配置 " + Program.ProfileName));
+            scanner.LoadProfile(Program.ProfileName);
+            Ui(() => AddLog("[3] 设置 JPG 画质 " + jq));
+            scanner.SetJPEGQuality(jq);
+            Ui(() => AddLog("[4] 枚举扫描仪（owner hwnd=" + hwndOwner + "）"));
+            var list = scanner.ListScanners(hwndOwner);
+            if (list == null || list.Length == 0) throw new Exception("枚举不到扫描仪（返回空）。请确认扫描仪已开机。");
+            string want = cfg.Get("Scanner", "");
+            string pick = list[0];
+            if (!string.IsNullOrEmpty(want))
+            {
+                var hit = list.FirstOrDefault(x => x == want);
+                if (hit != null) pick = hit;
+                else Ui(() => AddLog("⚠ 配置的扫描仪「" + want + "」不在列表里，改用「" + pick + "」"));
+            }
+            Ui(() => AddLog("[5] 使用扫描仪 → " + pick + "（列表共 " + list.Length + " 台）"));
+            scanner.SetScannerName(pick);
+            cfg.Set("Scanner", pick);
+            Ui(() => { cfg.Set("Scanner", pick); UpdateInfo(); });
+            Ui(() => AddLog("使用扫描仪：" + list[0] + "　基座能力集：" + (auto ? "自动模式" : "手动")));
+
+            string target = Path.Combine(RootDir, vol);
+            Directory.CreateDirectory(target);
+            Ui(() => lblStatus.Text = "等待进纸…");
+
+            var sw = Stopwatch.StartNew();
+            bool scanOk = true;
+            lastAborted = false; lastSalvaged = 0;
+            try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
+            catch (Exception ex)
+            {
+                scanOk = false; lastAborted = true;
+                Ui(() => AddLog("扫描中断：" + Scanner.Describe(ex) + Scanner.Hint(ex)));
+            }
+            Ui(() => AddLog("扫描" + (scanOk ? "结束" : "中断") + "，用时 " + Math.Round(sw.Elapsed.TotalSeconds, 1) + " 秒"));
+
+            // 无论扫描是否正常结束，都把暂存区里已经生成的页归档（中断/卡纸时抢救已扫页）
+            var files = Directory.GetFiles(Program.StagingDir)
+                .Where(f => Regex.IsMatch(Path.GetExtension(f), @"\.(jpe?g|tif?f|png|bmp)$", RegexOptions.IgnoreCase))
+                .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
+            if (files.Count == 0)
+            {
+                Ui(() => AddLog(scanOk ? "没有扫到页面（纸道可能是空的）。" : "中断时暂存区里没有可用页面。"));
+                Ui(() => lblStatus.Text = scanOk ? "无输出" : "已中断");
+                return;
+            }
+
+            int page = startPage, moved = 0, lastPage = startPage - 1;
+            foreach (var f in files)
+            {
+                string dst = Path.Combine(target, vol + "-" + page + ".jpg");
+                while (File.Exists(dst)) { page++; dst = Path.Combine(target, vol + "-" + page + ".jpg"); }
+                try
+                {
+                    File.Move(f, dst);
+                    moved++;
+                    lastPage = page;
+                    int p = page;
+                    // 这是工具自己推进页号，不能算成"用户手改"，否则换卷号后不会重算
+                    Ui(() =>
+                    {
+                        AddLog("  → " + Path.GetFileName(dst));
+                        suppressPageEvent = true;
+                        numPage.Value = Math.Min((decimal)p + 1, numPage.Maximum);
+                        suppressPageEvent = false;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    string name = Path.GetFileName(f);
+                    Ui(() => AddLog("  ✗ 归档失败（留在暂存区）：" + name + "　" + ex.Message));
+                }
+                page++;
+            }
+            lastSalvaged = moved;
+            if (moved != files.Count)
+                Ui(() => AddLog("⚠ 有 " + (files.Count - moved) + " 张没能归档，仍留在 " + Program.StagingDir));
+            Ui(() => AddLog((scanOk ? "完成" : "已抢救") + "：共 " + moved + " 张，页号 " + startPage + " → " + lastPage));
+            Ui(() => lblStatus.Text = (scanOk ? "完成 " : "抢救 ") + moved + " 张");
+        }
+
+        void MaterializeProfile(int highlight, int dpi, bool multifeed, bool auto, bool cont, int jpegQuality = 7)
+        {
+            Directory.CreateDirectory(Program.ProfileDir);
+            string ini = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.ini"), Encoding.GetEncoding(936));
+            MatchEvaluator repl = m => m.Groups[1].Value + Program.StagingDir;
+            foreach (var k in new[] { "SAVEFOLDER", "SAVEFOLDER_2", "SAVESUBFOLDER", "SAVESUBFOLDER_2" })
+                ini = Regex.Replace(ini, @"(?m)^(" + k + @"=).*$", repl);
+            ini = Regex.Replace(ini, @"(?m)^PROFILENAME=.*$", "PROFILENAME=" + Program.ProfileName);
+            ini = Regex.Replace(ini, @"(?m)^PREPROFILENAME=.*$", "PREPROFILENAME=" + Program.ProfileName);
+            ini = Regex.Replace(ini, @"(?m)^SCANCONTINUE=.*$", cont ? "SCANCONTINUE=1" : "SCANCONTINUE=0");
+            ini = Regex.Replace(ini, @"(?m)^SAVEFILEEXT=.*$", "SAVEFILEEXT=.jpg");
+            // 多页进纸检测同步写进 [DRIVER] 段（与 .dsi 的 32817 保持一致）
+            ini = Regex.Replace(ini, @"(?m)^DRIVERDOUBLEFEED=.*$",
+                  "DRIVERDOUBLEFEED=" + (multifeed ? cfg.Get("MF_On", "2") : cfg.Get("MF_Off", "0")));
+            ini = Regex.Replace(ini, @"(?m)^JPEGQUALITY=.*$", "JPEGQUALITY=" + jpegQuality);
+            File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".ini"), ini, Encoding.GetEncoding(936));
+
+            string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
+            // 配置头跟随已装驱动（版本/设备名），驱动升级后无需手改模板
+            string vFrom, vTo;
+            dsi = Caps.SyncHeader(dsi, Program.LiveCaps, out vFrom, out vTo);
+            if (vFrom != null && vTo != null && vFrom != vTo)
+                Log.W("[materialize] 配置头已跟随驱动：" + vFrom + " → " + vTo);
+            // 色调自动开关：ICAP_AUTOBRIGHT(4352)，1=自动 0=手动
+            dsi = SetCap(dsi, 4352, auto ? "1" : "0");
+            if (!auto)
+            {
+                dsi = SetCap(dsi, 4362, highlight.ToString());
+                // 色调预设：41021 = 5(普通) / 1(柔和)；与 4352=0 配合使用
+                dsi = SetCap(dsi, 41021, cfg.GetInt("TonePreset", 5).ToString());
+            }
+            else
+            {
+                string caps = cfg.Get("AUTO_CAPS", "");
+                foreach (var pair in caps.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var kv = pair.Split('=');
+                    int id, val;
+                    if (kv.Length == 2 && int.TryParse(kv[0], out id) && int.TryParse(kv[1], out val))
+                        dsi = SetCap(dsi, id, val.ToString());
+                }
+            }
+            dsi = SetCap(dsi, 4376, dpi.ToString());
+            dsi = SetCap(dsi, 4377, dpi.ToString());
+
+            // 驱动侧「继续扫描/等待续纸」：PFU 私有能力 41044（1=开 0=关）
+            dsi = SetCap(dsi, 41044, cont ? "1" : "0");
+
+            // 多页进纸检测：PFU 私有能力 32817（2=开 0=关，可通过配置改）
+            string mfCap = cfg.Get("MF_Cap", "32817");
+            int mfId;
+            if (int.TryParse(mfCap, out mfId))
+                dsi = SetCap(dsi, mfId, multifeed ? cfg.Get("MF_On", "2") : cfg.Get("MF_Off", "0"));
+            else
+                Log.W("[materialize] MF_Cap 配置不是数字，已忽略：" + mfCap);
+
+            // 白平衡跟踪：驱动「清理」页，PFU 私有能力 40995（0=禁用 1=启用 2=自动）
+            int wb = cboWb == null ? 0 : Math.Max(0, cboWb.SelectedIndex);
+            dsi = SetCap(dsi, 40995, wb.ToString());
+
+            // 清除颜色：驱动「清理」页，PFU 私有能力 40985（0=无 1=自动 2=白色）
+            // 光滑度：40960 在「自动」时生效、41061 在「白色」时生效（驱动按模式各存一份），两个一起写同样的值
+            int drop = cboDrop == null ? 0 : Math.Max(0, cboDrop.SelectedIndex);
+            int smooth = numSmooth == null ? -5 : (int)numSmooth.Value;
+            if (smooth < -5) smooth = -5;
+            if (smooth > 5) smooth = 5;
+            dsi = SetCap(dsi, 40985, drop.ToString());
+            dsi = SetCap(dsi, 40960, smooth.ToString());
+            dsi = SetCap(dsi, 41061, smooth.ToString());
+
+            // 进纸来源：4115 = ICAP_DUPLEXENABLED，32818 = 正/背面选择
+            //   正面 = 4115:0 32818:0 ｜ 背面 = 4115:0 32818:2 ｜ 双面 = 4115:1 32818:0
+            int feeder = cfg.GetInt("Feeder", 2);
+            dsi = SetCap(dsi, 4115, feeder == 2 ? "1" : "0");
+            dsi = SetCap(dsi, 32818, feeder == 1 ? "2" : "0");
+
+            // 页边距：41024 边缘修复、40996 页边填补
+            bool marginFix = chkMarginFix == null || chkMarginFix.Checked;
+            bool padding = chkPadding == null || chkPadding.Checked;
+            dsi = SetCap(dsi, 41024, marginFix ? "1" : "0");
+            dsi = SetCap(dsi, 40996, padding ? "1" : "0");
+            // 40998 = 填补区域四边幅度（FIX32 数组，0.1 = 1mm）。四边写同一值。
+            double padMm = numPadMm == null ? 1.0 : (double)numPadMm.Value;
+            if (padMm < 0.0) padMm = 0.0;
+            if (padMm > 10.0) padMm = 10.0;
+            double padV = padMm / 10.0;
+            int padWhole = (int)Math.Floor(padV);
+            int padFrac = (int)Math.Round((padV - padWhole) * 65536.0);
+            if (padFrac >= 65536) { padWhole++; padFrac = 0; }
+            var padSb = new StringBuilder();
+            for (int i = 0; i < 4; i++) padSb.Append(padWhole).Append(',').Append(padFrac).Append(',');
+            dsi = SetCapArray(dsi, 40998, padSb.ToString());
+
+            // 边缘裁剪·边距：PFU 私有能力 41000，FIX32、单位 mm（驱动「边缘裁剪」→ 输出大小=边距 → 边距(R)）
+            decimal cropMm = numCropMm == null ? 0M : numCropMm.Value;
+            if (cropMm < 0M) cropMm = 0M;
+            if (cropMm > 5M) cropMm = 5M;
+            int cropWhole = (int)Math.Floor(cropMm);
+            int cropFrac = (int)Math.Round((cropMm - cropWhole) * 65536M);
+            if (cropFrac >= 65536) { cropWhole++; cropFrac = 0; }
+            dsi = SetCapFix32(dsi, 41000, cropWhole, cropFrac);
+
+            // 消除装订孔：33009（0=禁用 1=启用+白填充 2=启用+背景色填充）、41093 模式（0=标准 1=高级）
+            bool holeOn = chkHole != null && chkHole.Checked;
+            int holeFill = cboHoleFill == null ? 0 : Math.Max(0, cboHoleFill.SelectedIndex);
+            int hole = !holeOn ? 0 : (holeFill == 1 ? 2 : 1);
+            int holeMode = (cboHoleMode != null && cboHoleMode.SelectedIndex == 1) ? 1 : 0;
+            dsi = SetCap(dsi, 33009, hole.ToString());
+            dsi = SetCap(dsi, 41093, holeMode.ToString());
+
+            // 空白页检测：4404（-2=禁用 -1=启用）、41085 判定边距（整数毫米）
+            bool blank = chkBlank == null || chkBlank.Checked;
+            int blankMm = numBlankMm == null ? 4 : (int)numBlankMm.Value;
+            dsi = SetCap(dsi, 4404, blank ? "-1" : "-2");
+            dsi = SetCap(dsi, 41085, blankMm.ToString());
+
+            File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".dsi"), dsi, new UTF8Encoding(false));
+
+            // 把实际写入的关键参数记到日志，便于核对
+            string[] ids = { "4352", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
+            var sb = new StringBuilder();
+            foreach (var id in ids)
+            {
+                var m = Regex.Match(dsi, "<name>" + id + @"</name><containerType>\d+</containerType><valueType>\d+</valueType><(?:value|whole)>(-?\d+)<");
+                if (m.Success) sb.Append("cap" + id + "=" + m.Groups[1].Value + "  ");
+            }
+            Log.W("[materialize] 漂白=" + (auto ? "自动" : highlight.ToString()) + " 色调预设=" + (auto ? "—" : (cfg.GetInt("TonePreset", 5) == 1 ? "柔和" : "普通")) + " DPI=" + dpi +
+                  " 多页进纸=" + (multifeed ? "开" : "关") + "(DRIVERDOUBLEFEED=" + (multifeed ? cfg.Get("MF_On", "2") : cfg.Get("MF_Off", "0")) + ") 连续扫描=" + (cont ? "开" : "关") +
+                  " 白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) +
+                  " 清除颜色=" + (drop == 0 ? "无" : (drop == 1 ? "自动" : "白色")) + "/光滑度" + smooth +
+                  " 进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面")) +
+                  " 页边距修复=" + (marginFix ? "开" : "关") + " 填补=" + (padding ? "开" : "关") + "(" + padMm.ToString("0.0") + "mm = " + padWhole + "+" + padFrac + "/65536)" + " 裁切边距=" + cropMm.ToString("0.0") + "mm" +
+                  " 装订孔=" + (hole == 0 ? "禁用" : (hole == 1 ? "启用/白" : "启用/背景色")) + " 模式=" + (holeMode == 0 ? "标准" : "高级") +
+                  " 空白页检测=" + (blank ? ("开/" + blankMm + "mm") : "关") + "  " + sb);
+            Ui(() => AddLog("  实际写入：" + sb.ToString().Trim() + "　连续扫描=" + (cont ? "开" : "关") + "　白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) + "　进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面"))));
+        }
+
+        // 数组型能力（containerType=3）：重写 <item> 列表
+        static string SetCapArray(string dsi, int id, string items)
+        {
+            string p = @"(<name>" + id + @"</name><containerType>\d+</containerType><valueType>\d+</valueType>(?:<numItem>\d+</numItem>)?<item>)[^<]*(</item>)";
+            if (Regex.IsMatch(dsi, p)) return Regex.Replace(dsi, p, m => m.Groups[1].Value + items + m.Groups[2].Value);
+            return dsi;
+        }
+
+        // FIX32 型能力：写 <whole> 和 <frac>（frac 是 /65536 的小数部分）
+        static string SetCapFix32(string dsi, int id, int whole, int frac)
+        {
+            string p = @"(<name>" + id + @"</name><containerType>\d+</containerType><valueType>7</valueType><whole>)-?\d+(</whole><frac>)-?\d+(</frac>)";
+            if (Regex.IsMatch(dsi, p))
+                return Regex.Replace(dsi, p, m => m.Groups[1].Value + whole + m.Groups[2].Value + frac + m.Groups[3].Value);
+            return dsi;
+        }
+
+        // 通用：改某个能力的数值（同时兼容 <value> 与 <whole>/<frac> 两种写法）
+        static string SetCap(string dsi, int id, string val)
+        {
+            string p1 = @"(<name>" + id + @"</name><containerType>\d+</containerType><valueType>\d+</valueType><value>)[^<]*(</value>)";
+            if (Regex.IsMatch(dsi, p1)) return Regex.Replace(dsi, p1, m => m.Groups[1].Value + val + m.Groups[2].Value);
+            string p2 = @"(<name>" + id + @"</name><containerType>\d+</containerType><valueType>\d+</valueType><whole>)\d+(</whole>)";
+            if (Regex.IsMatch(dsi, p2)) return Regex.Replace(dsi, p2, m => m.Groups[1].Value + val + m.Groups[2].Value);
+            return dsi;
+        }
+
+        // ---------- PaperStream 设置 ----------
+        void BtnDriver_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            if (!apiReady) { MessageBox.Show("扫描接口未就绪。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            if (chkAutoClean.Checked) CleanupProcesses(true);
+            busy = true; btnDriver.Enabled = false;
+            var owner = new Form { Text = "DriverOwner", Width = 240, Height = 120 };
+            IntPtr hw = owner.Handle;
+            try
+            {
+                Application.DoEvents();
+                DoDriverCore(hw);
+            }
+            catch (Exception ex) { AddLog("出错：" + Scanner.Describe(ex)); }
+            finally { try { owner.Dispose(); } catch { } btnDriver.Enabled = true; busy = false; }
+        }
+
+        void DoDriverCore(IntPtr hw)
+        {
+            MaterializeProfile((int)numHighlight.Value, Dpi, false, AutoMode, chkContinue.Checked, (int)numJpeg.Value);
+            scanner.LoadProfile(Program.ProfileName);
+            var list = scanner.ListScanners(hw);
+            if (list == null || list.Length == 0) { Ui(() => AddLog("枚举不到扫描仪，无法打开设置。请确认扫描仪已开机；必要时用「深度复位」。")); return; }
+            scanner.SetScannerName(list[0]);
+            var before = Caps.Read(Program.LiveCaps);
+            Ui(() => AddLog("正在打开 PaperStream 设置…（关掉对话框后会自动记录变化）"));
+
+            try { Program.PinDriverWindowAsync(); scanner.ShowDriverDialog(hw); }
+            catch (Exception dex) { Ui(() => AddLog("打开设置对话框失败：" + Scanner.Describe(dex))); return; }
+
+            Thread.Sleep(900);
+            var after = Caps.Read(Program.LiveCaps);
+            var diffs = new List<string>();
+            foreach (var kv in after)
+            {
+                string ov;
+                if (!before.TryGetValue(kv.Key, out ov)) continue;
+                if (ov != kv.Value && kv.Value != "" && kv.Value != "[..]") diffs.Add("cap " + kv.Key + " : " + ov + "  →  " + kv.Value);
+            }
+            if (diffs.Count == 0) { Ui(() => AddLog("没有检测到能力变化（可能点了取消）。")); return; }
+            Ui(() => { AddLog("检测到 " + diffs.Count + " 项能力变化："); foreach (var d in diffs) AddLog("  " + d); });
+
+            // 只记录，不自动改模板。
+            // 以前这里会把对话框里的值 MergeFile 进 base.dsi，等于把"随手一改"永久固化成扫描基线，
+            // 还会连带把未知能力一起写成默认（今天已两次踩到）。模板只能由显式控制的参数改动。
+            Snapshot("驱动界面");
+            // 驱动刚把当前能力写进 LiveCaps，重新探测一次（打开过驱动界面后灰显状态会随之更新）
+            LoadCapProbe(); ApplyCapabilityGating();
+            Ui(() => AddLog("（只记录变化，不改模板）如需把某项固化为默认，告诉我单独处理。"));
+        }
+
+        string SafeScannerName(IntPtr h)
+        {
+            try { var l = scanner.ListScanners(h); if (l != null && l.Length > 0) return l[0]; }
+            catch { }
+            return null;
+        }
+
+        void Snapshot(string tag)
+        {
+            try
+            {
+                if (!File.Exists(Program.LiveCaps)) { AddLog("驱动状态文件不存在：" + Program.LiveCaps); return; }
+                string dst = Path.Combine(Program.SnapDir, "caps-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + tag + ".xml");
+                File.Copy(Program.LiveCaps, dst, true);
+                AddLog("已保存能力快照：" + Path.GetFileName(dst));
+            }
+            catch (Exception ex) { AddLog("快照失败：" + ex.Message); }
+        }
+
+        // ================= 能力快照：命名保存 / 载入 =================
+        // 快照 = 驱动当时的能力全集（FJIC4800.xml 的副本）；旁边配一个 .meta 记录工具版本/驱动版本/机型，
+        // 载入时靠它给出"是不是旧版工具/别的机型存的"这类警告。载入只改界面+配置，不动模板。
+
+        void SaveSnapshotInteractive()
+        {
+            try
+            {
+                if (!File.Exists(Program.LiveCaps)) { AddLog("驱动状态文件不存在，无法保存快照：" + Program.LiveCaps); return; }
+                string def = "快照-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string name = PromptText("保存能力快照", "给这份快照起个名字（之后可在「载入设置」里选）：", def);
+                if (name == null) { AddLog("已取消保存快照。"); return; }
+                name = name.Trim();
+                if (name.Length == 0) { AddLog("快照名不能为空，已取消。"); return; }
+                foreach (char bad in Path.GetInvalidFileNameChars()) name = name.Replace(bad, '_');
+                string dst = Path.Combine(Program.SavedDir, name + ".xml");
+                Directory.CreateDirectory(Program.SavedDir);
+                if (File.Exists(dst))
+                {
+                    if (MessageBox.Show("已存在同名快照：「" + name + "」\n覆盖它吗？", "保存能力快照",
+                                        MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { AddLog("已取消覆盖。"); return; }
+                }
+                File.Copy(Program.LiveCaps, dst, true);
+                WriteSnapMeta(dst);
+                AddLog("已保存能力快照：" + name + "（" + Path.GetFileName(dst) + "）");
+                RefreshSnapList();
+            }
+            catch (Exception ex) { AddLog("保存快照失败：" + ex.Message); }
+        }
+
+        void WriteSnapMeta(string snapPath)
+        {
+            try
+            {
+                var caps = ReadSnapCaps(snapPath);
+                string ver = "", scn = "";
+                try
+                {
+                    string txt = File.ReadAllText(snapPath);
+                    var m1 = Regex.Match(txt, @"<version>([^<]*)</version>"); if (m1.Success) ver = m1.Groups[1].Value.Trim();
+                    var m2 = Regex.Match(txt, @"<scanner>([^<]*)</scanner>"); if (m2.Success) scn = m2.Groups[1].Value.Trim();
+                }
+                catch { }
+                var sb = new StringBuilder();
+                sb.AppendLine("Tool=" + Program.ToolVersion);
+                sb.AppendLine("Driver=" + ver);
+                sb.AppendLine("Scanner=" + scn);
+                sb.AppendLine("Saved=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("Caps=" + caps.Count);
+                File.WriteAllText(Path.ChangeExtension(snapPath, ".meta"), sb.ToString(), Encoding.UTF8);
+            }
+            catch (Exception ex) { Log.W("[snap] 写 meta 失败：" + ex.Message); }
+        }
+
+        static string ReadSnapMeta(string snapPath, string key)
+        {
+            try
+            {
+                string m = Path.ChangeExtension(snapPath, ".meta");
+                if (!File.Exists(m)) return "";
+                foreach (var line in File.ReadAllLines(m))
+                {
+                    int i = line.IndexOf('=');
+                    if (i > 0 && line.Substring(0, i).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                        return line.Substring(i + 1).Trim();
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        void RefreshSnapList()
+        {
+            try
+            {
+                if (cboSnap == null) return;
+                loadingSnapshot = true;
+                string keep = cboSnap.SelectedItem == null ? "" : cboSnap.SelectedItem.ToString();
+                cboSnap.Items.Clear();
+                cboSnap.Items.Add("（选择快照…）");
+                if (Directory.Exists(Program.SavedDir))
+                    foreach (var f in Directory.GetFiles(Program.SavedDir, "*.xml").OrderByDescending(x => File.GetLastWriteTime(x)))
+                        cboSnap.Items.Add(Path.GetFileNameWithoutExtension(f));
+                cboSnap.SelectedIndex = 0;
+                if (keep.Length > 0 && cboSnap.Items.Contains(keep)) cboSnap.SelectedItem = keep;
+            }
+            catch (Exception ex) { Log.W("[snap] 刷新快照列表失败：" + ex.Message); }
+            finally { loadingSnapshot = false; }
+        }
+
+        void LoadNamedSnapshot(string name)
+        {
+            if (loadingSnapshot) return;
+            string path = Path.Combine(Program.SavedDir, name + ".xml");
+            if (!File.Exists(path)) { AddLog("快照文件不存在：" + path); RefreshSnapList(); return; }
+            ApplySnapshot(path, name);
+        }
+
+        void LoadSnapshotFromFile()
+        {
+            using (var d = new OpenFileDialog())
+            {
+                d.Title = "载入能力快照";
+                d.Filter = "能力快照 (*.xml)|*.xml|所有文件 (*.*)|*.*";
+                d.InitialDirectory = Directory.Exists(Program.SavedDir) ? Program.SavedDir : Program.SnapDir;
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                ApplySnapshot(d.FileName, Path.GetFileNameWithoutExtension(d.FileName));
+            }
+        }
+
+        // 把一份快照里的能力尽量映射回界面；不认识/本机驱动不支持的项跳过并汇总告知
+        void ApplySnapshot(string path, string label)
+        {
+            try
+            {
+                var caps = ReadSnapCaps(path);
+                if (caps == null || caps.Count < 10)
+                {
+                    MessageBox.Show("这个文件里没有可用的能力数据（可能不是能力快照）：\n" + path, "载入设置",
+                                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                string snapVer = "", snapScan = "", curVer = "", curScan = "";
+                try
+                {
+                    string txt = File.ReadAllText(path);
+                    var a = Regex.Match(txt, @"<version>([^<]*)</version>"); if (a.Success) snapVer = a.Groups[1].Value.Trim();
+                    var b = Regex.Match(txt, @"<scanner>([^<]*)</scanner>"); if (b.Success) snapScan = b.Groups[1].Value.Trim();
+                }
+                catch { }
+                try
+                {
+                    if (File.Exists(Program.LiveCaps))
+                    {
+                        string txt = File.ReadAllText(Program.LiveCaps);
+                        var a = Regex.Match(txt, @"<version>([^<]*)</version>"); if (a.Success) curVer = a.Groups[1].Value.Trim();
+                        var b = Regex.Match(txt, @"<scanner>([^<]*)</scanner>"); if (b.Success) curScan = b.Groups[1].Value.Trim();
+                    }
+                }
+                catch { }
+
+                // —— 版本/机型核对 ——
+                string metaTool = ReadSnapMeta(path, "Tool");
+                var warn = new List<string>();
+                if (string.IsNullOrEmpty(metaTool))
+                    warn.Add("这份快照没有工具版本信息（可能是别的机器直接拷过来的驱动状态文件）");
+                else if (metaTool != Program.ToolVersion)
+                    warn.Add("快照由 ScandTool " + metaTool + " 保存，当前是 " + Program.ToolVersion + "；只应用能识别的项");
+                if (!string.IsNullOrEmpty(snapVer) && !string.IsNullOrEmpty(curVer) && snapVer != curVer)
+                    warn.Add("快照的驱动版本是 " + snapVer + "，当前驱动是 " + curVer + "；能力集可能不同");
+                if (!string.IsNullOrEmpty(snapScan) && !string.IsNullOrEmpty(curScan) && snapScan != curScan)
+                    warn.Add("快照来自机型「" + snapScan + "」，当前是「" + curScan + "」");
+
+                if (warn.Count > 0)
+                {
+                    string msg = string.Join("\n", warn.ToArray()) + "\n\n仍然载入吗？（只应用能识别的项，不会改动模板）";
+                    if (MessageBox.Show(msg, "载入设置 — 版本提示", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                    { AddLog("已取消载入快照：" + label); return; }
+                }
+
+                Func<int, string> G = id => { string v; return caps.TryGetValue(id, out v) ? v.Trim() : null; };
+                Func<int, int?> I = id =>
+                {
+                    var s = G(id);
+                    double d;
+                    if (s != null && s.Length > 0 &&
+                        double.TryParse(s, System.Globalization.NumberStyles.Float,
+                                        System.Globalization.CultureInfo.InvariantCulture, out d))
+                        return (int)Math.Round(d);
+                    return null;
+                };
+                Func<int, double?> D = id => { var s = G(id); double d; if (s != null && s.Length > 0 && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d)) return d; return null; };
+                Func<int, bool> driverOk = id => capSupport == null || capSupport.Contains(id);
+
+                int applied = 0;
+                var skipped = new List<string>();
+                loadingSnapshot = true; loading = true;
+                try
+                {
+                    Action<int, NumericUpDown, string> setNum = (id, ctl, nm) =>
+                    {
+                        if (ctl == null) return;
+                        var v = I(id);
+                        if (v == null) { skipped.Add(nm + "（快照无此项）"); return; }
+                        if (!driverOk(id)) { skipped.Add(nm + "（本机驱动不支持）"); return; }
+                        decimal d = v.Value;
+                        if (d < ctl.Minimum) d = ctl.Minimum;
+                        if (d > ctl.Maximum) d = ctl.Maximum;
+                        ctl.Value = d; applied++;
+                    };
+                    Action<int, ComboBox, string> setIdx = (id, ctl, nm) =>
+                    {
+                        if (ctl == null) return;
+                        var v = I(id);
+                        if (v == null) { skipped.Add(nm + "（快照无此项）"); return; }
+                        if (!driverOk(id)) { skipped.Add(nm + "（本机驱动不支持）"); return; }
+                        int k = v.Value;
+                        if (k < 0) k = 0;
+                        if (k >= ctl.Items.Count) k = ctl.Items.Count - 1;
+                        ctl.SelectedIndex = k; applied++;
+                    };
+                    Action<int, CheckBox, string> setChk = (id, ctl, nm) =>
+                    {
+                        if (ctl == null) return;
+                        var v = I(id);
+                        if (v == null) { skipped.Add(nm + "（快照无此项）"); return; }
+                        if (!driverOk(id)) { skipped.Add(nm + "（本机驱动不支持）"); return; }
+                        ctl.Checked = v.Value != 0; applied++;
+                    };
+
+                    setChk(32817, chkMultiFeed, "多页进纸检测");
+                    setIdx(40995, cboWb, "白平衡跟踪");
+                    setIdx(40985, cboDrop, "清除颜色");
+                    setChk(41024, chkMarginFix, "边缘修复");
+                    setChk(40996, chkPadding, "页边填补");
+                    setChk(41044, chkContinue, "连续扫描");
+                    setChk(4404, chkBlank, "跳过空白页");
+                    // 空白页：-2 禁用 / -1 启用
+                    var bl = I(4404);
+                    if (bl != null && driverOk(4404) && chkBlank != null) chkBlank.Checked = bl.Value == -1;
+                    setNum(41085, numBlankMm, "空白页判定边距");
+                    setNum(4376, null, "");   // DPI 是下拉，单独处理
+                    // DPI（下拉里没有就回退 200 并提示）
+                    var dpi = I(4376);
+                    if (dpi != null && driverOk(4376) && cboDpi != null)
+                    {
+                        string want = dpi.Value.ToString();
+                        if (cboDpi.Items.Contains(want)) { cboDpi.SelectedItem = want; applied++; }
+                        else skipped.Add("DPI=" + want + "（本机不支持该档）");
+                    }
+                    // 进纸来源：4115 + 32818
+                    var dup = I(4115); var side = I(32818);
+                    if (dup != null && side != null && driverOk(4115) && driverOk(32818) && cboFeeder != null)
+                    {
+                        cboFeeder.SelectedIndex = (dup.Value == 1 && side.Value == 0) ? 2 : (side.Value == 2 ? 1 : 0);
+                        applied++;
+                    }
+                    // 色调：4352 自动 / 4362 漂白 / 41021 预设
+                    var ab = I(4352);
+                    if (ab != null && driverOk(4352)) { cfg.Set("AutoMode", ab.Value == 1 ? "1" : "0"); applied++; }
+                    setNum(4362, numHighlight, "漂白值");
+                    var tp = I(41021);
+                    if (tp != null && driverOk(41021)) { cfg.Set("TonePreset", tp.Value.ToString()); applied++; }
+                    // 光滑度：40960(自动档)/41061(白色档)
+                    var sm = I(40960) ?? I(41061);
+                    if (sm != null && (driverOk(40960) || driverOk(41061)) && numSmooth != null)
+                    {
+                        decimal d = sm.Value;
+                        if (d < numSmooth.Minimum) d = numSmooth.Minimum;
+                        if (d > numSmooth.Maximum) d = numSmooth.Maximum;
+                        numSmooth.Value = d; applied++;
+                    }
+                    // 填补幅度：40998 数组，取第一对 whole,frac → mm = (w + frac/65536) * 10
+                    var pad = G(40998);
+                    if (pad != null && driverOk(40998) && numPadMm != null)
+                    {
+                        var parts = pad.Split(',');
+                        double w = 0, f = 0;
+                        if (parts.Length >= 2 && double.TryParse(parts[0], out w) && double.TryParse(parts[1], out f))
+                        {
+                            decimal mm = (decimal)((w + f / 65536.0) * 10.0);
+                            if (mm < numPadMm.Minimum) mm = numPadMm.Minimum;
+                            if (mm > numPadMm.Maximum) mm = numPadMm.Maximum;
+                            numPadMm.Value = mm; applied++;
+                        }
+                        else skipped.Add("填补幅度（数组格式无法解析）");
+                    }
+                    // 裁切边距：41000 whole.frac → mm
+                    var crop = D(41000);
+                    if (crop != null && driverOk(41000) && numCropMm != null)
+                    {
+                        decimal mm = (decimal)crop.Value;
+                        if (mm < numCropMm.Minimum) mm = numCropMm.Minimum;
+                        if (mm > numCropMm.Maximum) mm = numCropMm.Maximum;
+                        numCropMm.Value = mm; applied++;
+                    }
+                    // 装订孔：33009 = 0 禁用 / 1 启用+白 / 2 启用+背景色；41093 模式
+                    var hole = I(33009);
+                    if (hole != null && driverOk(33009))
+                    {
+                        if (chkHole != null) chkHole.Checked = hole.Value != 0;
+                        if (cboHoleFill != null) cboHoleFill.SelectedIndex = hole.Value == 2 ? 1 : 0;
+                        applied++;
+                    }
+                    setIdx(41093, cboHoleMode, "装订孔模式");
+                }
+                finally { loading = false; loadingSnapshot = false; }
+
+                SaveCfg();
+                UpdateBleachNow();
+                UpdateDropNow();
+                AddLog("已载入快照「" + label + "」：应用 " + applied + " 项"
+                       + (skipped.Count > 0 ? "，跳过 " + skipped.Count + " 项（" + string.Join("、", skipped.ToArray()) + "）" : ""));
+                Log.W("[snap] 载入 " + path + " → 应用 " + applied + "，跳过 " + skipped.Count);
+            }
+            catch (Exception ex) { AddLog("载入快照失败：" + ex.Message); }
+        }
+
+        static Dictionary<int, string> ReadSnapCaps(string path)
+        {
+            var d = new Dictionary<int, string>();
+            try
+            {
+                string txt = File.ReadAllText(path);
+                foreach (Match m in Regex.Matches(txt, @"<capability>(.*?)</capability>", RegexOptions.Singleline))
+                {
+                    string body = m.Groups[1].Value;
+                    var nm = Regex.Match(body, @"<name>(\d+)</name>");
+                    if (!nm.Success) continue;
+                    int id;
+                    if (!int.TryParse(nm.Groups[1].Value, out id)) continue;
+                    var iv = Regex.Match(body, @"<item>([^<]*)</item>");
+                    var wf = Regex.Match(body, @"<whole>(-?\d+)</whole>\s*<frac>(-?\d+)</frac>");
+                    var vv = Regex.Match(body, @"<value>([^<]*)</value>");
+                    if (vv.Success) d[id] = vv.Groups[1].Value.Trim();
+                    else if (wf.Success)
+                    {
+                        // FIX32：值 = whole + frac/65536，必须换算成小数，不能把 "2.32768" 当字符串拼
+                        double w, f;
+                        if (double.TryParse(wf.Groups[1].Value, out w) && double.TryParse(wf.Groups[2].Value, out f))
+                            d[id] = (w + f / 65536.0).ToString("0.0####", System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                    else if (iv.Success) d[id] = iv.Groups[1].Value.Trim().TrimEnd(',');
+                }
+            }
+            catch (Exception ex) { Log.W("[snap] 解析快照失败：" + ex.Message); }
+            return d;
+        }
+
+        // 简易文本输入框（WinForms 没有内置 InputBox）
+        string PromptText(string title, string prompt, string def)
+        {
+            using (var dlg = new Form
+            {
+                Text = title,
+                ClientSize = new Size(430, 150),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
+                Font = this.Font
+            })
+            {
+                dlg.Controls.Add(new Label { Text = prompt, Left = 14, Top = 16, Width = 400, Height = 20 });
+                var tb = new TextBox { Left = 14, Top = 42, Width = 400, Text = def };
+                dlg.Controls.Add(tb);
+                var ok = new Button { Text = "确定", Left = 246, Top = 100, Width = 84, Height = 30, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "取消", Left = 336, Top = 100, Width = 78, Height = 30, DialogResult = DialogResult.Cancel };
+                dlg.Controls.Add(ok); dlg.Controls.Add(cancel);
+                dlg.AcceptButton = ok; dlg.CancelButton = cancel;
+                tb.SelectAll();
+                return dlg.ShowDialog(this) == DialogResult.OK ? tb.Text : null;
+            }
+        }
+
+
+        void OpenFolder()
+        {
+            string d = VolumeDir;
+            if (!Directory.Exists(d)) { AddLog("目录还不存在：" + d + "（扫描时自动创建）"); return; }
+            Process.Start("explorer.exe", "\"" + d + "\"");
+        }
+
+        // ================= 热键 =================
+        string Hk(string key, string def) { return cfg.Get(key, def); }
+        string Hint(string key, string def) { string s = cfg.Get(key, def); return string.IsNullOrEmpty(s) ? "" : "  (" + s + ")"; }
+
+        bool IsKey(Keys keyData, string cfgKey, string def)
+        {
+            uint mods, vk;
+            if (!HotkeyApi.TryParse(cfg.Get(cfgKey, def), out mods, out vk)) return false;
+            Keys want = Keys.None;
+            if ((mods & HotkeyApi.MOD_ALT) != 0) want |= Keys.Alt;
+            if ((mods & HotkeyApi.MOD_CONTROL) != 0) want |= Keys.Control;
+            if ((mods & HotkeyApi.MOD_SHIFT) != 0) want |= Keys.Shift;
+            return (keyData & Keys.Modifiers) == want && (keyData & Keys.KeyCode) == (Keys)vk;
+        }
+
+        bool RegHot(int id, string text, bool silent = false)
+        {
+            uint mods, vk;
+            if (!HotkeyApi.TryParse(text, out mods, out vk))
+            {
+                Log.W("[hotkey] 键位无法解析：" + text);
+                if (!silent) AddLog("⚠ 热键配置无法解析：" + text);
+                return false;
+            }
+            bool ok = HotkeyApi.RegisterHotKey(Handle, id, mods | HotkeyApi.MOD_NOREPEAT, vk);
+            if (!ok)
+            {
+                Log.W("[hotkey] 注册失败(被占用?)：" + text + " id=" + id);
+                if (!silent) AddLog("⚠ 热键注册失败（可能被别的程序占用）：" + text);
+            }
+            else Log.W("[hotkey] 注册成功：" + text + " id=" + id);
+            return ok;
+        }
+
+        void UnregHot(int id) { try { HotkeyApi.UnregisterHotKey(Handle, id); } catch { } }
+
+        void HotkeyInit()
+        {
+            RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"));
+            RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"));
+            UpdateHotkeyUi();
+            ApplyArm(cfg.Get("HK_Armed", "0") == "1", false);
+        }
+
+        void ApplyArm(bool on, bool save = true)
+        {
+            // 状态没变就直接返回：否则已启用时再按一次「启用」会重复注册 → 刷出一堆"注册失败"假警报
+            if (on == hkArmed)
+            {
+                UpdateHotkeyUi();
+                if (save) { cfg.Set("HK_Armed", on ? "1" : "0"); SaveCfg(); }
+                return;
+            }
+            if (on)
+            {
+                var bad = new List<string>();
+                if (!RegHot(HK_SCAN, Hk("HK_Scan", "PgDn"))) bad.Add(Hk("HK_Scan", "PgDn"));
+                if (!RegHot(HK_VOLUME, Hk("HK_Volume", "PgUp"))) bad.Add(Hk("HK_Volume", "PgUp"));
+                if (!RegHot(HK_FRONT, Hk("HK_Front", "Pause"))) bad.Add(Hk("HK_Front", "Pause"));
+                hkArmed = true;
+                Log.W("[hotkey] 全局热键已启用" + (bad.Count > 0 ? "（失败 " + string.Join("、", bad.ToArray()) + "）" : ""));
+                if (bad.Count > 0)
+                    AddLog("全局热键部分启用失败（被占用）：" + string.Join("、", bad.ToArray()) + "　其余已生效");
+                else
+                    AddLog("全局热键已启用：" + Hk("HK_Scan", "PgDn") + " 开始扫描 ｜ " + Hk("HK_Volume", "PgUp") + " 改卷号 ｜ " + Hk("HK_Front", "Pause") + " 置顶");
+            }
+            else
+            {
+                UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+                hkArmed = false;
+                Log.W("[hotkey] 全局热键已禁用");
+                AddLog("全局热键已禁用（" + Hk("HK_Enable", "Ctrl+F1") + " 可再启用）");
+            }
+            UpdateHotkeyUi();
+            if (save) { cfg.Set("HK_Armed", on ? "1" : "0"); SaveCfg(); }
+        }
+
+        void HotkeyVolume()
+        {
+            ShowUpFront();
+            txtVolume.Focus();
+            string s = txtVolume.Text ?? "";
+            if (s.Length > 0) txtVolume.Text = s.Substring(0, s.Length - 1);
+            txtVolume.SelectionStart = txtVolume.TextLength;
+            txtVolume.SelectionLength = 0;
+            AddLog("改卷号：已删去末位，补完按 " + Hk("HK_Scan", "PgDn") + " 开始扫描");
+        }
+
+        void ShowUpFront()
+        {
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Show(); Activate(); BringToFront();
+        }
+
+        void HotkeyFront()
+        {
+            ShowUpFront();
+            TopMost = !TopMost;
+            AddLog(TopMost ? "控制台已置顶" : "已取消置顶");
+        }
+
+        bool ToggleByKey(Keys keyData)
+        {
+            if (IsKey(keyData, "HK_MultiFeed", "Alt+M")) { chkMultiFeed.Checked = !chkMultiFeed.Checked; AddLog("多页进纸检测 → " + (chkMultiFeed.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_Continue", "Alt+L")) { chkContinue.Checked = !chkContinue.Checked; AddLog("连续扫描 → " + (chkContinue.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_AutoClean", "Alt+C")) { chkAutoClean.Checked = !chkAutoClean.Checked; AddLog("自动结束 ScandAll → " + (chkAutoClean.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_MarginFix", "Alt+R")) { chkMarginFix.Checked = !chkMarginFix.Checked; AddLog("边缘修复 → " + (chkMarginFix.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_Padding", "Alt+P")) { chkPadding.Checked = !chkPadding.Checked; AddLog("页边填补 → " + (chkPadding.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_Hole", "Alt+H")) { chkHole.Checked = !chkHole.Checked; AddLog("消除装订孔 → " + (chkHole.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_Blank", "Alt+B")) { chkBlank.Checked = !chkBlank.Checked; AddLog("跳过空白页 → " + (chkBlank.Checked ? "开" : "关")); return true; }
+            if (IsKey(keyData, "HK_Wb", "Alt+W")) { cboWb.SelectedIndex = (cboWb.SelectedIndex + 1) % 3; AddLog("白平衡跟踪 → " + cboWb.SelectedItem); return true; }
+            if (IsKey(keyData, "HK_Drop", "Alt+E"))
+            {
+                cboDrop.SelectedIndex = (cboDrop.SelectedIndex + 1) % 3;
+                AddLog("清除颜色 → " + cboDrop.SelectedItem + (cboDrop.SelectedIndex == 0 ? "（此时光滑度不生效）" : "　光滑度 " + (int)numSmooth.Value));
+                return true;
+            }
+            if (IsKey(keyData, "HK_Smooth", "Alt+S"))
+            {
+                numSmooth.Focus(); numSmooth.Select(0, numSmooth.Text.Length);
+                AddLog("光滑度：直接输 -5..5 后按回车（当前 " + (int)numSmooth.Value + "，清除颜色选「自动/白色」才生效）");
+                return true;
+            }
+            if (IsKey(keyData, "HK_Feeder", "Alt+F")) { cboFeeder.SelectedIndex = (cboFeeder.SelectedIndex + 1) % 3; AddLog("进纸来源 → " + cboFeeder.SelectedItem); return true; }
+            if (IsKey(keyData, "HK_HoleFill", "Alt+G")) { cboHoleFill.SelectedIndex = 1 - cboHoleFill.SelectedIndex; AddLog("填充颜色 → " + cboHoleFill.SelectedItem); return true; }
+            if (IsKey(keyData, "HK_HoleMode", "Alt+O")) { cboHoleMode.SelectedIndex = 1 - cboHoleMode.SelectedIndex; AddLog("装订孔模式 → " + cboHoleMode.SelectedItem); return true; }
+            if (IsKey(keyData, "HK_Dpi", "Alt+D")) { cboDpi.SelectedIndex = (cboDpi.SelectedIndex + 1) % cboDpi.Items.Count; AddLog("DPI → " + cboDpi.SelectedItem); return true; }
+            if (IsKey(keyData, "HK_Jpeg", "Alt+J")) { int v = (int)numJpeg.Value; numJpeg.Value = v >= 7 ? 1 : v + 1; AddLog("JPG 画质 → " + (int)numJpeg.Value); return true; }
+            if (IsKey(keyData, "HK_Bleach1", "Alt+1")) { SetMode(230); return true; }
+            if (IsKey(keyData, "HK_Bleach2", "Alt+2")) { SetMode(215); return true; }
+            if (IsKey(keyData, "HK_Bleach3", "Alt+3")) { SetMode(200); return true; }
+            if (IsKey(keyData, "HK_Bleach4", "Alt+4")) { SetSoft(); return true; }
+            if (IsKey(keyData, "HK_Bleach5", "Alt+5")) { SetMode(-1); return true; }
+            return false;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (ToggleByKey(keyData)) return true;
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312)   // WM_HOTKEY
+            {
+                int id = m.WParam.ToInt32();
+                Log.W("[hotkey] WM_HOTKEY id=" + id);
+                switch (id)
+                {
+                    case HK_ENABLE: ApplyArm(true); break;
+                    case HK_DISABLE: ApplyArm(false); break;
+                    case HK_SCAN:
+                        if (!hkArmed) break;
+                        if (busy) { AddLog("正在扫描，忽略 " + Hk("HK_Scan", "PgDn")); break; }
+                        BtnScan_Click(null, EventArgs.Empty);
+                        break;
+                    case HK_VOLUME: if (hkArmed) HotkeyVolume(); break;
+                    case HK_FRONT: if (hkArmed) HotkeyFront(); break;
+                }
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        // 老式助记符风格：Alt+字母 → "(&M)"（显示为下划线 M）；其它组合照原样显示
+        string HintM(string cfgKey, string def)
+        {
+            string combo = cfg.Get(cfgKey, def);
+            uint mods, vk;
+            if (!HotkeyApi.TryParse(combo, out mods, out vk)) return "";
+            if (mods == HotkeyApi.MOD_ALT)
+            {
+                string[] parts = combo.Split('+');
+                return " (&" + parts[parts.Length - 1].Trim() + ")";
+            }
+            return " (" + combo + ")";
+        }
+
+        void UpdateHotkeyUi()
+        {
+            try
+            {
+                
+                if (txtHkScan != null) txtHkScan.Text = Hk("HK_Scan", "PgDn");
+                if (txtHkVolume != null) txtHkVolume.Text = Hk("HK_Volume", "PgUp");
+                if (txtHkFront != null) txtHkFront.Text = Hk("HK_Front", "Pause");
+                if (txtHkEnable != null) txtHkEnable.Text = Hk("HK_Enable", "Ctrl+F1");
+                if (txtHkDisable != null) txtHkDisable.Text = Hk("HK_Disable", "Alt+F1");
+                if (lblHkState != null)
+                {
+                    lblHkState.Text = hkArmed ? "全局热键：已启用" : "全局热键：未启用";
+                    lblHkState.ForeColor = hkArmed ? Color.ForestGreen : Color.FromArgb(120, 120, 120);
+                }
+                if (btnHkToggle != null) btnHkToggle.Text = hkArmed ? "禁用" : "启用";
+
+                chkMultiFeed.Text = "多页进纸检测" + HintM("HK_MultiFeed", "Alt+M");
+                chkContinue.Text = "连续扫描" + HintM("HK_Continue", "Alt+L");
+                chkAutoClean.Text = "自动结束 ScandAll" + HintM("HK_AutoClean", "Alt+C");
+                chkMarginFix.Text = "边缘修复" + HintM("HK_MarginFix", "Alt+R");
+                chkPadding.Text = "页边填补" + HintM("HK_Padding", "Alt+P");
+                chkHole.Text = "启用" + HintM("HK_Hole", "Alt+H");
+                chkBlank.Text = "跳过空白页" + HintM("HK_Blank", "Alt+B");
+                btnWeak.Text = "弱 230" + HintM("HK_Bleach1", "Alt+1");
+                btnMid.Text = "中 215" + HintM("HK_Bleach2", "Alt+2");
+                btnStrong.Text = "强 200" + HintM("HK_Bleach3", "Alt+3");
+                btnSoft.Text = "柔和" + HintM("HK_Bleach4", "Alt+4");
+                btnAuto.Text = "自动" + HintM("HK_Bleach5", "Alt+5");
+                if (lblDpi != null) lblDpi.Text = "DPI" + HintM("HK_Dpi", "Alt+D");
+                if (lblJpeg != null) lblJpeg.Text = "JPG 画质" + HintM("HK_Jpeg", "Alt+J");
+                if (lblWb != null) lblWb.Text = "白平衡跟踪" + HintM("HK_Wb", "Alt+W");
+                if (lblDrop != null) lblDrop.Text = "清除颜色" + HintM("HK_Drop", "Alt+E");
+                if (lblSmooth != null) lblSmooth.Text = "光滑度" + HintM("HK_Smooth", "Alt+S");
+                if (lblFeeder != null) lblFeeder.Text = "进纸来源" + HintM("HK_Feeder", "Alt+F");
+                if (lblHoleFill != null) lblHoleFill.Text = "填充颜色" + HintM("HK_HoleFill", "Alt+G");
+                if (lblHoleMode != null) lblHoleMode.Text = "模式" + HintM("HK_HoleMode", "Alt+O");
+                tipHint.SetToolTip(btnWeak, "手动漂白 230　" + Hk("HK_Bleach1", "Alt+1"));
+                tipHint.SetToolTip(btnMid, "手动漂白 215　" + Hk("HK_Bleach2", "Alt+2"));
+                tipHint.SetToolTip(btnStrong, "手动漂白 200　" + Hk("HK_Bleach3", "Alt+3"));
+                tipHint.SetToolTip(btnSoft, "色调预设：柔和　" + Hk("HK_Bleach4", "Alt+4"));
+                tipHint.SetToolTip(btnAuto, "色调：自动　" + Hk("HK_Bleach5", "Alt+5"));
+                tipHint.SetToolTip(cboWb, "循环切换 禁用/启用/自动　" + Hk("HK_Wb", "Alt+W"));
+                tipHint.SetToolTip(cboDrop, "清除颜色：无/自动/白色（驱动「清理」页 40985）\r\n循环切换　" + Hk("HK_Drop", "Alt+E"));
+                tipHint.SetToolTip(numSmooth, "光滑度 -5..5（40960 自动时生效 / 41061 白色时生效）\r\n清除颜色选「无」时驱动忽略它　" + Hk("HK_Smooth", "Alt+S"));
+                tipHint.SetToolTip(cboFeeder, "循环切换 正面/背面/双面　" + Hk("HK_Feeder", "Alt+F"));
+                tipHint.SetToolTip(cboHoleFill, "白色：用纯白色填补；背景色：用纸张背景色填补");
+                tipHint.SetToolTip(cboHoleMode, "标准：填充直径在8mm以下的装订孔；高级：填充直径在13mm以下的装订孔");
+                tipHint.SetToolTip(cboDpi, "循环 200/300/600/1200　" + Hk("HK_Dpi", "Alt+D"));
+                tipHint.SetToolTip(numJpeg, "循环 1..7　" + Hk("HK_Jpeg", "Alt+J"));
+
+                LayoutHints();
+            }
+            catch (Exception ex) { Log.W("[hotkey] 更新提示失败：" + ex.Message); }
+        }
+
+        // 标签是自动宽度的，加了助记符提示后必须按实际宽度重排紧跟其后的控件，否则会互相压盖
+        void LayoutHints()
+        {
+            try
+            {
+                if (lblDpi != null && cboDpi != null) cboDpi.Left = lblDpi.Right + 6;
+                if (lblJpeg != null && cboDpi != null) lblJpeg.Left = cboDpi.Right + 16;
+                if (lblJpeg != null && numJpeg != null) numJpeg.Left = lblJpeg.Right + 6;
+
+                if (chkMultiFeed != null)
+                {
+                    int left = numJpeg.Right + 20;
+                    if (left < 300) left = 300;
+                    chkMultiFeed.Left = left;
+                }
+                if (lblWb != null && cboWb != null) cboWb.Left = lblWb.Right + 8;
+                if (lblDrop != null && cboDrop != null) cboDrop.Left = lblDrop.Right + 8;
+                if (cboDrop != null && lblSmooth != null) lblSmooth.Left = cboDrop.Right + 18;
+                if (lblSmooth != null && numSmooth != null) numSmooth.Left = lblSmooth.Right + 8;
+                if (numSmooth != null && lblSmoothHint != null) lblSmoothHint.Left = numSmooth.Right + 10;
+                if (lblFeeder != null && cboFeeder != null) cboFeeder.Left = lblFeeder.Right + 6;
+                // 消除装订孔：两个下拉左边缘对齐（标签宽度不同，取较宽的那个作为起点）
+                int holeLeft = 0;
+                if (lblHoleFill != null) holeLeft = Math.Max(holeLeft, lblHoleFill.Right + 8);
+                if (lblHoleMode != null) holeLeft = Math.Max(holeLeft, lblHoleMode.Right + 8);
+                if (holeLeft > 0)
+                {
+                    if (cboHoleFill != null) cboHoleFill.Left = holeLeft;
+                    if (cboHoleMode != null) cboHoleMode.Left = holeLeft;
+                }
+            }
+            catch (Exception ex) { Log.W("[hotkey] 排版失败：" + ex.Message); }
+        }
+
+        // 应用右下角面板里的全局键位：先查语法、查自身重复、再实测注册（能发现被系统/别的程序占用）
+        void ApplyHotkeySettings()
+        {
+            string sScan = txtHkScan.Text.Trim(), sVol = txtHkVolume.Text.Trim(), sFront = txtHkFront.Text.Trim();
+            string sEn = txtHkEnable.Text.Trim(), sDis = txtHkDisable.Text.Trim();
+
+            var errs = new List<string>();
+            var seen = new Dictionary<string, string>();
+            var items = new[] {
+                new KeyValuePair<string,string>("开始扫描", sScan),
+                new KeyValuePair<string,string>("改卷号", sVol),
+                new KeyValuePair<string,string>("置顶", sFront),
+                new KeyValuePair<string,string>("启用热键", sEn),
+                new KeyValuePair<string,string>("禁用热键", sDis)
+            };
+            foreach (var it in items)
+            {
+                uint mods, vk;
+                if (!HotkeyApi.TryParse(it.Value, out mods, out vk)) { errs.Add("【" + it.Key + "】键位写法无法识别：" + it.Value); continue; }
+                string norm = mods + ":" + vk;
+                string prev;
+                if (seen.TryGetValue(norm, out prev)) errs.Add("【" + it.Key + "】与【" + prev + "】撞键：" + it.Value);
+                else seen[norm] = it.Key;
+            }
+            // 与窗口内 Alt 快捷键对撞
+            string[] altKeys = { "HK_MultiFeed","HK_Continue","HK_AutoClean","HK_MarginFix","HK_Padding","HK_Hole","HK_Blank",
+                                 "HK_Wb","HK_Drop","HK_Smooth","HK_Feeder","HK_HoleFill","HK_HoleMode","HK_Dpi","HK_Jpeg",
+                                 "HK_Bleach1","HK_Bleach2","HK_Bleach3","HK_Bleach4","HK_Bleach5" };
+            var altSeen = new Dictionary<string, string>();
+            foreach (var k in altKeys)
+            {
+                uint m2, v2;
+                if (!HotkeyApi.TryParse(cfg.Get(k, ""), out m2, out v2)) continue;
+                string norm = m2 + ":" + v2;
+                string prev;
+                if (altSeen.TryGetValue(norm, out prev)) errs.Add("窗口内快捷键重复：" + cfg.Get(k, "") + "（" + k + " 与 " + prev + "）");
+                else altSeen[norm] = k;
+                if (seen.ContainsKey(norm)) errs.Add("窗口内快捷键 " + cfg.Get(k, "") + " 与全局键撞车");
+            }
+            if (errs.Count > 0)
+            {
+                string msg = string.Join("\r\n", errs.ToArray());
+                AddLog("热键设置未生效：" + msg.Replace("\r\n", "；"));
+                MessageBox.Show(msg, "热键设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 实测注册：先全部注销，再按新值注册，失败就回滚
+            UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+            var fails = new List<string>();
+            // 五个键都实注册一遍（哪怕当前未启用），这样能立刻发现被系统/别的程序占用
+            if (!RegHot(HK_ENABLE, sEn, true)) fails.Add("启用热键 " + sEn);
+            if (!RegHot(HK_DISABLE, sDis, true)) fails.Add("禁用热键 " + sDis);
+            if (!RegHot(HK_SCAN, sScan, true)) fails.Add("开始扫描 " + sScan);
+            if (!RegHot(HK_VOLUME, sVol, true)) fails.Add("改卷号 " + sVol);
+            if (!RegHot(HK_FRONT, sFront, true)) fails.Add("置顶 " + sFront);
+            // 未启用时把这三个临时注销（探测用）
+            if (!hkArmed) { UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); }
+            if (fails.Count > 0)
+            {
+                UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+                RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"), true);
+                RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"), true);
+                if (hkArmed)
+                {
+                    RegHot(HK_SCAN, Hk("HK_Scan", "PgDn"), true);
+                    RegHot(HK_VOLUME, Hk("HK_Volume", "PgUp"), true);
+                    RegHot(HK_FRONT, Hk("HK_Front", "Pause"), true);
+                }
+                string msg = "这些键位被系统或其它程序占用，未生效：\r\n" + string.Join("\r\n", fails.ToArray());
+                AddLog("热键设置未生效：被占用 → " + string.Join("、", fails.ToArray()));
+                MessageBox.Show(msg, "热键设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            cfg.Set("HK_Enable", sEn); cfg.Set("HK_Disable", sDis);
+            cfg.Set("HK_Scan", sScan); cfg.Set("HK_Volume", sVol); cfg.Set("HK_Front", sFront);
+            SaveCfg(); UpdateHotkeyUi();
+            Log.W("[hotkey] 键位已更新：" + sScan + "/" + sVol + "/" + sFront + "/" + sEn + "/" + sDis);
+            AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
+        }
+
+        // 续扫提示自动完成：把界面开关同步到监听线程
+        void ApplyAutoFinish()
+        {
+            try
+            {
+                int sec = numAutoFinishSec == null ? cfg.GetInt("AutoFinishWait", 5) : (int)numAutoFinishSec.Value;
+                if (sec < 0) sec = 0;
+                if (sec > 120) sec = 120;
+                // 复选框关掉、或秒数填 0 → 都不自动点（工作线程留着但阈值 0 会直接跳过）
+                int eff = chkAutoFinish.Checked ? sec : 0;
+                bool changed = DriverWait.WaitSeconds != eff;
+                DriverWait.WaitSeconds = eff;
+                DriverWait.Report = s => { try { BeginInvoke((Action)(() => AddLog(s))); } catch { } };
+                if (eff > 0) DriverWait.Start();     // Start() 是幂等的，线程已在跑就直接返回
+                if (changed)
+                    Log.W("[waitdlg] 等待阈值已改为 " + (eff == 0 ? "不自动点" : eff + " 秒") + "（工作线程每 0.5 秒读一次，立即生效）");
+            }
+            catch (Exception ex) { Log.W("[waitdlg] 应用设置失败：" + ex.Message); }
+        }
+
+        void AddLog(string s)
+        {
+            Log.W(s);
+            if (txtLog == null) return;
+            if (txtLog.TextLength > 200000) txtLog.Clear();
+            txtLog.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + s + Environment.NewLine);
+        }
+
+        void Ui(Action a)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired) { try { BeginInvoke(a); } catch { } }
+            else a();
+        }
+    }
+}
