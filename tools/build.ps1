@@ -32,12 +32,17 @@ $refs = @(
   'System.Xml.dll',
   'System.Drawing.dll',
   'System.Windows.Forms.dll',
+  'System.ServiceProcess.dll',
   'C:\Windows\Microsoft.NET\Framework\v4.0.30319\WPF\UIAutomationClient.dll',
   'C:\Windows\Microsoft.NET\Framework\v4.0.30319\WPF\UIAutomationTypes.dll',
   $ntwain
 ) | ForEach-Object { '/r:' + $_ }
 
-$res = '/resource:' + $ntwain + ',NTwain.dll'
+$res = @('/resource:' + $ntwain + ',NTwain.dll')
+$tplDsi = Join-Path $root 'template\base.dsi'
+$tplIni = Join-Path $root 'template\base.ini'
+if (Test-Path $tplDsi) { $res += '/resource:' + $tplDsi + ',tpl_base.dsi' }
+if (Test-Path $tplIni) { $res += '/resource:' + $tplIni + ',tpl_base.ini' }
 
 $ico = Join-Path $root 'icon\scantool.ico'
 $icoArgs = @()

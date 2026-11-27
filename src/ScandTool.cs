@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.3";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.4";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -263,6 +263,7 @@ namespace ScandTool
             {
                 foreach (var d in new[] { Base, TemplateDir, StagingDir, ConfigDir, LogDir, SnapDir, SavedDir })
                     Directory.CreateDirectory(d);
+                EnsureTemplates();
                 try
                 {
                     var fi = new FileInfo(LogFile);
@@ -283,6 +284,7 @@ namespace ScandTool
                 SetCurrentDirectory(AppDir);
                 var argv = Environment.GetCommandLineArgs();
                 if (argv.Length > 1 && argv[1] == "--selftest") { SelfTest.Run(argv.Length > 2 ? argv[2] : "scan"); return; }
+                if (argv.Length > 1 && argv[1] == "--envcheck") { RunEnvCheckCli(); return; }
 
                 // 单实例：GUI 只允许开一个；已经有实例就把它的窗口弹到最前面，本进程退出
                 bool firstInstance;
@@ -302,6 +304,54 @@ namespace ScandTool
             {
                 MessageBox.Show("启动失败：\n" + ex.Message, "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        // 模板以嵌入资源随 exe 分发：拷到哪都能自己补齐 template\base.ini / base.dsi（真正"带着走"）
+        public static void EnsureTemplates()
+        {
+            foreach (var n in new[] { "base.ini", "base.dsi" })
+            {
+                string path = Path.Combine(TemplateDir, n);
+                try
+                {
+                    if (File.Exists(path) && new FileInfo(path).Length > 0) continue;
+                    var asm = Assembly.GetExecutingAssembly();
+                    using (var st = asm.GetManifestResourceStream("tpl_" + n))
+                    {
+                        if (st == null) { Log.W("[setup] 缺少嵌入模板 tpl_" + n); continue; }
+                        var buf = new byte[st.Length];
+                        int read = 0;
+                        while (read < buf.Length) { int k = st.Read(buf, read, buf.Length - read); if (k <= 0) break; read += k; }
+                        Directory.CreateDirectory(TemplateDir);
+                        File.WriteAllBytes(path, buf);
+                        Log.W("[setup] 已从嵌入资源恢复模板：" + path + "（" + buf.Length + " 字节）");
+                    }
+                }
+                catch (Exception ex) { Log.W("[setup] 恢复模板失败 " + path + "：" + ex.Message); }
+            }
+        }
+
+        // 命令行环境自检：ScandTool.exe --envcheck（结果写 logs\envcheck.txt 与 tool.log）
+        static void RunEnvCheckCli()
+        {
+            var c = new Cfg();
+            c.Load();
+            IScanEngine eng = new TwainScanner();
+            try
+            {
+                eng.SetFilter(c.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"));
+                eng.Init();
+            }
+            catch (Exception ex) { Log.W("[envcheck] 引擎初始化失败：" + ex.Message); eng = null; }
+            try
+            {
+                string report = EnvCheck.Format(EnvCheck.Run(eng, c, 0, "（命令行模式不探测能力表）"));
+                File.WriteAllText(Path.Combine(LogDir, "envcheck.txt"), report, Encoding.UTF8);
+            }
+            catch (Exception ex) { Log.W("[envcheck] 检查失败：" + ex.Message); }
+            finally { try { if (eng != null) eng.Exit(); } catch { } }
+            // 硬退出：跳过 AppDomain 关闭钩子，否则 NTwain 的 WPF 消息钩子在卸载时会抛"无效的窗口句柄"
+            Environment.Exit(0);
         }
     }
 
@@ -474,6 +524,176 @@ namespace ScandTool
             {
                 File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8);
             }
+        }
+    }
+
+    // ---------------- 环境自检：驱动、依赖、目录、配置是否齐全 ----------------
+    static class EnvCheck
+    {
+        public class Item
+        {
+            public string Level;      // OK / WARN / FAIL / INFO
+            public string Text;
+            public Item(string l, string t) { Level = l; Text = t; }
+        }
+
+        static void Add(List<Item> list, string level, string text) { list.Add(new Item(level, text)); Log.W("[envcheck] " + level + " " + text); }
+
+        static string Ver(string path)
+        {
+            try { if (!File.Exists(path)) return null; return FileVersionInfo.GetVersionInfo(path).FileVersion; }
+            catch { return null; }
+        }
+
+        static bool Writable(string dir)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".write-test-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                File.WriteAllText(probe, "x");
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static List<Item> Run(IScanEngine engine, Cfg cfg, int capCount, string capSource)
+        {
+            var L = new List<Item>();
+            // 1) 本体
+            string exe = Application.ExecutablePath;
+            Add(L, "OK", "程序：" + exe + "　版本 " + Program.ToolVersion + "　" + (new FileInfo(exe).Length / 1024) + " KB");
+            Add(L, "OK", "数据目录（跟 exe 走）：" + Program.Base);
+            int rid = Program.IntegrityRid();
+            Add(L, rid >= 0 && rid < 0x2000 ? "WARN" : "OK",
+                "进程完整性级别：" + Program.IntegrityName(rid) + (rid >= 0 && rid < 0x2000 ? "（受限，可能写不了系统目录 / 枚举不到扫描仪，建议从资源管理器正常启动）" : ""));
+
+            // 2) 引擎
+            string wantEngine = (cfg.Get("Engine", "twain") ?? "twain");
+            Add(L, "OK", "扫描引擎：配置 Engine=" + wantEngine + "，实际使用 " + (engine == null ? "（未初始化）" : engine.EngineName));
+
+            // 3) TWAIN 组件
+            string dsm1 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "twain_32.dll");
+            string dsm2 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"SysWOW64\TWAINDSM.dll");
+            string v1 = Ver(dsm1), v2 = Ver(dsm2);
+            if (v2 != null) Add(L, "OK", "TWAIN DSM：" + dsm2 + "（" + v2 + "）");
+            else if (v1 != null) Add(L, "WARN", "TWAIN DSM：只有旧版 " + dsm1 + "（" + v1 + "），没有 TWAINDSM.dll");
+            else Add(L, "FAIL", "找不到 TWAIN DSM（twain_32.dll / TWAINDSM.dll 都没有）");
+
+            string[] dsFiles = { @"C:\Windows\twain_32\Fjicube\Fjic4800.ds", @"C:\Windows\twain_32\Fjicube" };
+            bool dsFound = false;
+            try { dsFound = Directory.Exists(dsFiles[1]) && Directory.GetFiles(dsFiles[1], "*.ds").Length > 0; } catch { }
+            Add(L, dsFound ? "OK" : "WARN", dsFound ? "PaperStream 数据源：" + dsFiles[1] + " 下有 " + Directory.GetFiles(dsFiles[1], "*.ds").Length + " 个 .ds（含 fi-7460 的 Fjic4800.ds）" : "没找到 C:\\Windows\\twain_32\\Fjicube\\ 下的数据源文件（驱动可能没装好）");
+
+            // 4) 驱动服务 / 运行时镜像 / 设置槽
+            try
+            {
+                var svc = System.ServiceProcess.ServiceController.GetServices().FirstOrDefault(x => x.ServiceName == "FJTWSVIC");
+                if (svc == null) Add(L, "WARN", "驱动服务 FJTWSVIC 未注册（若确认只装了驱动，可能服务名不同）");
+                else Add(L, svc.Status == System.ServiceProcess.ServiceControllerStatus.Running ? "OK" : "WARN", "驱动服务 FJTWSVIC：" + svc.Status);
+            }
+            catch (Exception ex) { Add(L, "WARN", "查询驱动服务失败：" + ex.Message); }
+
+            if (File.Exists(Program.LiveCaps))
+            {
+                string ver = Regex.Match(File.ReadAllText(Program.LiveCaps, Encoding.UTF8), "<version>([^<]*)</version>").Groups[1].Value;
+                string scan = Regex.Match(File.ReadAllText(Program.LiveCaps, Encoding.UTF8), "<scanner>([^<]*)</scanner>").Groups[1].Value;
+                Add(L, "OK", "驱动运行时镜像：" + Program.LiveCaps + "（驱动 " + ver + " / " + scan + "）");
+            }
+            else Add(L, "WARN", "驱动运行时镜像不存在：" + Program.LiveCaps + "（打开一次 PaperStream 设置后才会生成，能力灰显会退化为按 FTS 槽探测）");
+
+            try
+            {
+                string fts = @"C:\ProgramData\Fujitsu\iCube\FTS";
+                int n = Directory.Exists(fts) ? Directory.GetFiles(fts, "FTS_EX*.xml").Length : 0;
+                Add(L, n > 0 ? "OK" : "WARN", "驱动设置槽：" + fts + " 下 " + n + " 个 FTS_EX*.xml");
+            }
+            catch (Exception ex) { Add(L, "WARN", "读取驱动设置槽失败：" + ex.Message); }
+
+            // 5) 能力探测
+            Add(L, capCount > 20 ? "OK" : "WARN", "能力探测：" + capCount + " 项，来源 " + (string.IsNullOrEmpty(capSource) ? "<未知>" : capSource));
+
+            // 6) 数据源枚举
+            if (engine != null)
+            {
+                try
+                {
+                    var names = engine.ListScanners(IntPtr.Zero);
+                    Add(L, names != null && names.Length > 0 ? "OK" : "FAIL",
+                        "数据源枚举：" + (names == null || names.Length == 0 ? "0 台（扫描仪没开机？驱动没装好？）" : names.Length + " 台 → " + string.Join(" | ", names)));
+                    string saved = cfg.Get("Scanner", "");
+                    if (!string.IsNullOrEmpty(saved) && names != null && names.Length > 0)
+                        Add(L, names.Contains(saved) ? "OK" : "WARN", "配置里的扫描仪「" + saved + "」" + (names.Contains(saved) ? "在列表中" : "不在列表中（扫描时会改用第一台并记日志）"));
+                }
+                catch (Exception ex) { Add(L, "FAIL", "数据源枚举失败：" + ex.Message); }
+            }
+
+            // 7) 模板与配置
+            foreach (var n in new[] { "base.ini", "base.dsi" })
+            {
+                string p = Path.Combine(Program.TemplateDir, n);
+                if (File.Exists(p) && new FileInfo(p).Length > 0) Add(L, "OK", "模板：" + p + "（" + new FileInfo(p).Length + " 字节）");
+                else Add(L, "FAIL", "模板缺失：" + p + "（嵌入资源会自动补，重启一次程序即可）");
+            }
+            try
+            {
+                string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
+                string tv = Regex.Match(dsi, "<version>([^<]*)</version>").Groups[1].Value;
+                string driveVer = File.Exists(Program.LiveCaps) ? Regex.Match(File.ReadAllText(Program.LiveCaps, Encoding.UTF8), "<version>([^<]*)</version>").Groups[1].Value : "";
+                if (!string.IsNullOrEmpty(driveVer) && !string.IsNullOrEmpty(tv) && tv != driveVer)
+                    Add(L, "WARN", "模板头版本与驱动不一致：模板 " + tv + " / 驱动 " + driveVer + "（每次扫描会自动同步，一般不用管）");
+                else if (!string.IsNullOrEmpty(tv)) Add(L, "OK", "模板版本：兼容驱动 " + tv);
+            }
+            catch { }
+
+            if (File.Exists(Program.ConfigFile)) Add(L, "OK", "配置：" + Program.ConfigFile + "（" + new FileInfo(Program.ConfigFile).Length + " 字节）");
+            else Add(L, "WARN", "配置不存在：" + Program.ConfigFile + "（下次启动会用默认值并自动生成）");
+            if (cfg != null)
+            {
+                string vol = cfg.Get("Volume", "1804341");
+                Add(L, Regex.IsMatch(vol, @"^\d{7}$") ? "OK" : "WARN", "当前卷号：" + vol + (Regex.IsMatch(vol, @"^\d{7}$") ? "" : "（不是 7 位数字，扫描前必须改）"));
+                string root = cfg.Get("OutRoot", @"E:\扫描专区");
+                Add(L, Writable(root) ? "OK" : "FAIL", "输出根目录：" + root + (Writable(root) ? "（可写）" : "（不可写/不存在，无法归档）"));
+            }
+
+            // 8) 工作目录可写
+            foreach (var pair in new[] { new[] { "config", Program.ConfigDir }, new[] { "logs", Program.LogDir }, new[] { "staging", Program.StagingDir }, new[] { "caps", Program.SnapDir } })
+                Add(L, Writable(pair[1]) ? "OK" : "FAIL", "目录 " + pair[0] + "：" + pair[1] + (Writable(pair[1]) ? "" : "（不可写）"));
+
+            // 9) 暂存区残留
+            try
+            {
+                int left = Directory.Exists(Program.StagingDir)
+                    ? Directory.GetFiles(Program.StagingDir).Count(f => Regex.IsMatch(Path.GetExtension(f), @"\.(jpe?g|tif?f|png|bmp)$", RegexOptions.IgnoreCase))
+                    : 0;
+                if (left > 0) Add(L, "WARN", "暂存区残留 " + left + " 张图（下次扫描会先移到 staging-recover\\，不会丢）");
+                else Add(L, "OK", "暂存区干净");
+            }
+            catch { }
+
+            // 10) 内嵌资源
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                bool tpl = asm.GetManifestResourceInfo("tpl_base.dsi") != null;
+                bool ntw = asm.GetManifestResourceInfo("NTwain.dll") != null;
+                Add(L, tpl && ntw ? "OK" : "WARN", "内嵌资源：模板 " + (tpl ? "有" : "缺") + "，NTwain " + (ntw ? "有" : "缺"));
+            }
+            catch { }
+
+            return L;
+        }
+
+        public static string Format(List<Item> items)
+        {
+            var sb = new StringBuilder();
+            int ok = items.Count(x => x.Level == "OK"), warn = items.Count(x => x.Level == "WARN"), fail = items.Count(x => x.Level == "FAIL");
+            sb.AppendLine("环境检查　" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("正常 " + ok + " 项　警告 " + warn + " 项　失败 " + fail + " 项");
+            sb.AppendLine(new string('-', 72));
+            foreach (var it in items) sb.AppendLine("[" + it.Level + "] " + it.Text);
+            return sb.ToString();
         }
     }
 
@@ -1153,12 +1373,17 @@ namespace ScandTool
             pBlank.Controls.Add(new Label { Text = "mm", Left = 146, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
             pnlAdv.Controls.Add(pBlank);
 
-            var p5 = new GroupBox { Text = "维护", Width = 360, Height = 92, Margin = new Padding(0, 0, 0, 8) };
-            var btnDeep = new Button { Text = "深度复位", Left = 12, Top = 22, Width = 336, Height = 30 };
+            var p5 = new GroupBox { Text = "维护", Width = 360, Height = 128, Margin = new Padding(0, 0, 0, 8) };
+            var btnEnv = new Button { Text = "环境检查", Left = 12, Top = 22, Width = 336, Height = 30 };
+            btnEnv.Name = "btnEnvCheck";
+            btnEnv.Click += (s, e) => RunEnvCheck();
+            p5.Controls.Add(btnEnv);
+            tipHint.SetToolTip(btnEnv, "检查驱动/DSM/数据源/模板/配置/目录是否齐全，结果同时写 logs\\envcheck-*.txt");
+            var btnDeep = new Button { Text = "深度复位", Left = 12, Top = 58, Width = 336, Height = 30 };
             btnDeep.Name = "btnDeep";
             btnDeep.Click += (s, e) => { if (MessageBox.Show("深度复位会结束驱动宿主进程并重建接口（也会顺手结束 ScandAll PRO），正在扫描时会中断。继续？", "扫描工具", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) DeepReset(); };
             p5.Controls.Add(btnDeep);
-            p5.Controls.Add(new Label { Text = "扫描仪/驱动卡住时用「深度复位」", Left = 12, Top = 62, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
+            p5.Controls.Add(new Label { Text = "卡住/异常时用「深度复位」（会自动重启）", Left = 12, Top = 98, AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) });
             pnlAdv.Controls.Add(p5);
 
             // ---------- 预设配置（能力快照的保存 / 载入） ----------
@@ -1507,6 +1732,7 @@ namespace ScandTool
             RefreshSnapList();
         }
 
+
         // 选扫描引擎：config.ini 的 Engine=twain（默认，只要驱动）| scandall（老路子，要装 ScandAll PRO）
         IScanEngine CreateEngine()
         {
@@ -1679,6 +1905,52 @@ namespace ScandTool
         }
 
         // 深度复位：连 DS 宿主一起清掉，然后重建 API 实例（仅在普通流程反复失败时用）
+        // 环境检查：驱动/DSM/数据源/模板/配置/目录，全查一遍，结果落到日志 + 弹窗
+        void RunEnvCheck()
+        {
+            string report;
+            try
+            {
+                var items = EnvCheck.Run(scanner, cfg, capSupport == null ? 0 : capSupport.Count, capProbeSource);
+                report = EnvCheck.Format(items);
+            }
+            catch (Exception ex) { report = "环境检查自身出错：" + ex.Message; }
+            try { File.WriteAllText(Path.Combine(Program.LogDir, "envcheck-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"), report, Encoding.UTF8); } catch { }
+            AddLog("—— 环境检查 ——");
+            foreach (var line in report.Split(new[] { '\n' })) if (line.Trim().Length > 0) AddLog("  " + line.TrimEnd());
+            ShowTextDialog("环境检查", report);
+        }
+
+        void ShowTextDialog(string title, string text)
+        {
+            using (var dlg = new Form
+            {
+                Text = title,
+                ClientSize = new Size(780, 540),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.SizableToolWindow,
+                MinimizeBox = false,
+                ShowInTaskbar = false,
+                Font = this.Font
+            })
+            {
+                var tb = new TextBox
+                {
+                    Left = 10, Top = 10, Width = 760, Height = 480,
+                    Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
+                    Font = new Font("Consolas", 9F), Text = text.Replace("\n", "\r\n")
+                };
+                dlg.Controls.Add(tb);
+                var btnCopy = new Button { Text = "复制", Left = 570, Top = 498, Width = 90, Height = 30 };
+                btnCopy.Click += (s2, e2) => { try { Clipboard.SetText(text); btnCopy.Text = "已复制"; } catch { } };
+                dlg.Controls.Add(btnCopy);
+                var btnClose = new Button { Text = "关闭", Left = 670, Top = 498, Width = 90, Height = 30, DialogResult = DialogResult.OK };
+                dlg.Controls.Add(btnClose);
+                dlg.AcceptButton = btnClose; dlg.CancelButton = btnClose;
+                dlg.ShowDialog(this);
+            }
+        }
+
         // 深度复位：连 DS 宿主一起清掉，然后按当前配置重建引擎（TWAIN 版会重开会话）
         void DeepReset()
         {
