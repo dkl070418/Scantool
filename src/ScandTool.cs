@@ -27,6 +27,36 @@ namespace ScandTool
         public const string ProfileName = "ScanTool";
         public const string ToolVersion = "1.0.2";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
+        // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
+        static Program()
+        {
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
+        }
+
+        static Assembly ResolveEmbeddedAssembly(object sender, ResolveEventArgs e)
+        {
+            try
+            {
+                if (e.Name == null || e.Name.IndexOf("NTwain", StringComparison.OrdinalIgnoreCase) < 0) return null;
+                var asm = Assembly.GetExecutingAssembly();
+                using (var st = asm.GetManifestResourceStream("NTwain.dll"))
+                {
+                    if (st == null) { Log.W("[asm] 找不到嵌入的 NTwain.dll"); return null; }
+                    var buf = new byte[st.Length];
+                    int read = 0;
+                    while (read < buf.Length)
+                    {
+                        int n = st.Read(buf, read, buf.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    Log.W("[asm] 从嵌入资源加载 NTwain.dll（" + buf.Length + " 字节）");
+                    return Assembly.Load(buf);
+                }
+            }
+            catch (Exception ex) { Log.W("[asm] 加载嵌入的 NTwain.dll 失败：" + ex.Message); return null; }
+        }
+
         static string ResolveBase()
         {
             try
@@ -370,6 +400,31 @@ namespace ScandTool
                 try { File.AppendAllText(sf, line + Environment.NewLine, Encoding.UTF8); } catch { }
             };
             w("=== selftest start: " + what + " ===");
+            if (what == "twain")
+            {
+                // 纯驱动自检：开 DSM、列数据源、把 base.dsi 用 CUSTOMDSDATA 下发（不需要纸、不启动扫描）
+                try
+                {
+                    w("engine: TWAIN direct (NTwain)");
+                    var t = new TwainScanner();
+                    t.Init(); w("Init OK");
+                    var names = t.ListScanners(IntPtr.Zero);
+                    w("sources(" + names.Length + "): " + string.Join(" | ", names));
+                    if (names.Length == 0) { w("RESULT: FAIL (no source)"); return; }
+                    t.SetScannerName(names.FirstOrDefault(n => n.IndexOf("PaperStream", StringComparison.OrdinalIgnoreCase) >= 0) ?? names[0]);
+                    string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
+                    t.ApplyProfileXml(dsi);
+                    w("about to push custom ds data (" + dsi.Length + " chars)");
+                    var dsProbe = typeof(TwainScanner).GetMethod("PushCustomDsDataForTest", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                    var msg = dsProbe.Invoke(t, null);
+                    w("push result: " + msg);
+                    t.Exit();
+                    w("RESULT: PASS (twain)");
+                }
+                catch (Exception ex) { w("EXCEPTION: " + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
             try
             {
                 // 1. 生成 ScanTool 配置（200dpi -> staging）
@@ -422,9 +477,29 @@ namespace ScandTool
         }
     }
 
-    class Scanner
+    // 扫描引擎接口：ScandAll API 版（Scanner）与 TWAIN 直连版（TwainScanner）都实现它
+    interface IScanEngine
+    {
+        string EngineName { get; }
+        void Init();
+        void Exit();
+        string[] ListProfiles();
+        void LoadProfile(string name);
+        string[] ListScanners(IntPtr hwnd);
+        void SetScannerName(string name);
+        string GetScannerNameRaw();
+        void SetJPEGQuality(int rate1to7);
+        void ApplyProfileXml(string xml);          // TWAIN 用：把 .dsi 内容直接交给驱动；ScandAll 版忽略
+        void BatchScan(string tmpFolder, IntPtr hwnd);
+        void ShowDriverDialog(IntPtr hwnd);
+    }
+
+    class Scanner : IScanEngine
     {
         Assembly asm; Type tBP, tScan; object bp, sc;
+        public string EngineName { get { return "ScandAll PRO API"; } }
+        public void ApplyProfileXml(string xml) { }     // ScandAll 版靠 public_profiles 里的 .ini/.dsi，不需要单独下发
+
         public void Init()
         {
             asm = Assembly.LoadFrom(Path.Combine(Program.ApiDir, "PFU.ScandAllPRO.dll"));
@@ -854,7 +929,7 @@ namespace ScandTool
         bool pageEditedByUser;           // 用户是否自己改过页号
         bool lastAborted;
         int lastSalvaged;
-        Scanner scanner = new Scanner();
+        IScanEngine scanner = new Scanner();
         bool apiReady;
         const int DefaultStartPage = 100;
         const int CollapsedWidth = 620;
@@ -1408,8 +1483,16 @@ namespace ScandTool
             ApplyCapabilityGating();
             try
             {
+                scanner = CreateEngine();
                 scanner.Init(); apiReady = true;
-                AddLog("ScandAll 配置：" + string.Join(", ", scanner.ListProfiles()));
+                AddLog("扫描引擎：" + scanner.EngineName);
+                var profs = scanner.ListProfiles();
+                if (profs != null && profs.Length > 0) AddLog("ScandAll 配置：" + string.Join(", ", profs));
+                if (scanner is TwainScanner)
+                {
+                    if (chkAutoClean != null) { chkAutoClean.Checked = false; chkAutoClean.Enabled = false; chkAutoClean.Text = "自动结束 ScandAll（TWAIN 模式不需要）"; }
+                    AddLog("TWAIN 模式：参数通过 CUSTOMDSDATA 直接交给驱动，不写 C:\\ProgramData，也不需要 ScandAll PRO");
+                }
                 SuggestPageStart();
                 CheckScanners(true);
             }
@@ -1423,9 +1506,21 @@ namespace ScandTool
             RefreshSnapList();
         }
 
-        void SaveCfg()
+        // 选扫描引擎：config.ini 的 Engine=twain（默认，只要驱动）| scandall（老路子，要装 ScandAll PRO）
+        IScanEngine CreateEngine()
         {
-            cfg.Set("Volume", txtVolume.Text.Trim());
+            string want = (cfg.Get("Engine", "twain") ?? "twain").Trim().ToLowerInvariant();
+            Log.W("[engine] config Engine=" + want);
+            if (want == "scandall")
+            {
+                if (Directory.Exists(Program.ApiDir)) return new Scanner();
+                AddLog("⚠ Engine=scandall 但没找到 " + Program.ApiDir + "　→ 改用 TWAIN 直连");
+            }
+            return new TwainScanner();
+        }
+
+        void SaveCfg()
+        {            cfg.Set("Volume", txtVolume.Text.Trim());
             cfg.Set("OutRoot", txtOutRoot.Text.Trim());
             cfg.Set("Page", ((int)numPage.Value).ToString());
             cfg.Set("Highlight", ((int)numHighlight.Value).ToString());
@@ -1805,7 +1900,8 @@ namespace ScandTool
             ini = Regex.Replace(ini, @"(?m)^DRIVERDOUBLEFEED=.*$",
                   "DRIVERDOUBLEFEED=" + (multifeed ? cfg.Get("MF_On", "2") : cfg.Get("MF_Off", "0")));
             ini = Regex.Replace(ini, @"(?m)^JPEGQUALITY=.*$", "JPEGQUALITY=" + jpegQuality);
-            Program.WriteProfile(Program.ProfileName + ".ini", ini, Encoding.GetEncoding(936));
+            if (!(scanner is TwainScanner))
+                Program.WriteProfile(Program.ProfileName + ".ini", ini, Encoding.GetEncoding(936));
 
             string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
             // 配置头跟随已装驱动（版本/设备名），驱动升级后无需手改模板
@@ -1906,7 +2002,13 @@ namespace ScandTool
             dsi = SetCap(dsi, 4404, blank ? "-1" : "-2");
             dsi = SetCap(dsi, 41085, blankMm.ToString());
 
-            Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
+            if (scanner is TwainScanner)
+            {
+                // TWAIN 直连：整份 XML 通过 DAT_CUSTOMDSDATA 交给驱动，完全不碰 C:\ProgramData
+                scanner.ApplyProfileXml(dsi);
+                Log.W("[materialize] TWAIN 模式：.dsi 通过 CUSTOMDSDATA 下发（未写 public_profiles）");
+            }
+            else Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
 
             // 把实际写入的关键参数记到日志，便于核对
             string[] ids = { "4352", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };

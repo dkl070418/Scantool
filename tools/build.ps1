@@ -1,15 +1,22 @@
-# build.ps1 - rebuild ScandTool.exe from src\ScandTool.cs (ASCII only, no Chinese literals)
+# build.ps1 - rebuild ScandTool.exe from src\*.cs (ASCII only, no Chinese literals)
 # Requires: .NET Framework 4.x csc.exe (x86). Output: <repo root>\ScandTool.exe (root = parent of tools\)
+#
+# NTwain.dll (MIT, TWAIN library) is referenced at compile time AND embedded as a resource,
+# so the shipped exe stays a single file (Program.ResolveEmbeddedAssembly loads it from memory).
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
 if (-not (Test-Path (Join-Path $root 'src\ScandTool.cs'))) { $root = 'H:\Software\Scand' }
-$src  = Join-Path $root 'src\ScandTool.cs'
+$srcMain = Join-Path $root 'src\ScandTool.cs'
+$srcTwain = Join-Path $root 'src\TwainEngine.cs'
 $out  = Join-Path $root 'ScandTool.exe'
 $csc  = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+$ntwain = 'D:\TOOLS\embedded\dotnet\ntwain\extract-3.1.0\lib\net40-client\NTwain.dll'
 
 if (-not (Test-Path $csc)) { throw "csc.exe not found: $csc" }
-if (-not (Test-Path $src)) { throw "source not found: $src" }
+if (-not (Test-Path $srcMain)) { throw "source not found: $srcMain" }
+if (-not (Test-Path $srcTwain)) { throw "source not found: $srcTwain" }
+if (-not (Test-Path $ntwain)) { throw "NTwain.dll not found: $ntwain  (run tools\twain-probe\build-ntprobe.ps1 once, see README)" }
 
 # keep a copy of the previous binary
 if (Test-Path $out) {
@@ -26,8 +33,11 @@ $refs = @(
   'System.Drawing.dll',
   'System.Windows.Forms.dll',
   'C:\Windows\Microsoft.NET\Framework\v4.0.30319\WPF\UIAutomationClient.dll',
-  'C:\Windows\Microsoft.NET\Framework\v4.0.30319\WPF\UIAutomationTypes.dll'
+  'C:\Windows\Microsoft.NET\Framework\v4.0.30319\WPF\UIAutomationTypes.dll',
+  $ntwain
 ) | ForEach-Object { '/r:' + $_ }
+
+$res = '/resource:' + $ntwain + ',NTwain.dll'
 
 $ico = Join-Path $root 'icon\scantool.ico'
 $icoArgs = @()
@@ -40,7 +50,7 @@ $cscArgs = @(
   '/codepage:65001',
   '/optimize+',
   ('/out:' + $out)
- ) + $refs + $icoArgs + @($src)
+ ) + $refs + $icoArgs + @($res) + @($srcMain) + @($srcTwain)
 
 Write-Output 'compiling...'
 $log = & $csc @cscArgs 2>&1

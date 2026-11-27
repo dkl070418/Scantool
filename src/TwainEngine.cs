@@ -1,0 +1,291 @@
+// TwainEngine.cs - TWAIN 直连扫描引擎（基于 NTwain 3.1.0，MIT），不依赖 ScandAll PRO
+//
+// 与旧 Scanner 类实现同一套 IScanEngine 接口，MainForm 只要换引擎即可：
+//   * 参数下发：MaterializeProfile 仍然拼那份 .dsi XML，但不再写 C:\ProgramData，
+//     而是用 DG_CONTROL/DAT_CUSTOMDSDATA/MSG_SET 直接交给驱动（ScandAll 内部也是这一步）；
+//   * 取图：TWSX_NATIVE 传输拿到的是 DIB（不是 HBITMAP），自己解析并存成 JPEG，
+//     文件名沿用 ScandAll 的习惯（0001.jpg），所以上层的归档/改名逻辑一行都不用改。
+//
+// 踩过的坑（都写在 notes\00-总览与经验.md 里）：
+//   1) native 传输是 DIB：BITMAPINFOHEADER + 调色板 + 像素；biHeight>0 表示自底向上，要 FlipY；
+//   2) DIB 转出来的 Bitmap DPI 元数据是 96，必须按 biXPelsPerMeter 自己 SetResolution；
+//   3) 设备被残留进程占着时 ds.Open() 直接 Failure —— 先结束 FJTWMKIC 并重启 FJTWSVIC 服务。
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using NTwain;
+using NTwain.Data;
+
+namespace ScandTool
+{
+    class TwainScanner : IScanEngine
+    {
+        public string EngineName { get { return "TWAIN 直连（NTwain）"; } }
+
+        TwainSession session;
+        DataSource src;
+        string wantedName = "";
+        int jpegQuality = 7;          // 1..7，跟界面上「JPG 画质」一致
+        string profileXml;            // 待下发的 .dsi 内容（MaterializeProfile 给的）
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalUnlock(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalFree(IntPtr h);
+
+        // ---------------- 会话 ----------------
+        public void Init()
+        {
+            if (session != null) return;
+            var appId = TWIdentity.CreateFromAssembly(DataGroups.Image, typeof(TwainScanner).Assembly);
+            var s = new TwainSession(appId);
+            var rc = s.Open();
+            if (rc != ReturnCode.Success) throw new Exception("TWAIN DSM 打开失败：" + rc);
+            s.TransferError += (o, e) => Log.W("[twain] 传输错误：" + e.ReturnCode);
+            session = s;
+            Log.W("[twain] DSM 已打开（NTwain " + typeof(TwainSession).Assembly.GetName().Version + "）");
+            var names = ListScanners(IntPtr.Zero);
+            Log.W("[twain] 数据源 " + names.Length + " 个：" + string.Join(" | ", names));
+        }
+
+        public void Exit()
+        {
+            try { if (session != null) session.Close(); } catch (Exception ex) { Log.W("[twain] 关闭会话失败：" + ex.Message); }
+            session = null;
+            src = null;
+        }
+
+        void EnsureSession()
+        {
+            if (session == null) throw new Exception("TWAIN 会话未初始化");
+        }
+
+        // ---------------- 数据源 ----------------
+        public string[] ListScanners(IntPtr hwnd)
+        {
+            EnsureSession();
+            try { return session.GetSources().Select(x => x.Name).ToArray(); }
+            catch (Exception ex) { Log.W("[twain] 枚举数据源失败：" + ex.Message); return new string[0]; }
+        }
+
+        public void SetScannerName(string n) { wantedName = n ?? ""; }
+        public string GetScannerNameRaw() { return src == null ? (wantedName ?? "") : src.Name; }
+
+        DataSource PickSource()
+        {
+            EnsureSession();
+            var all = session.GetSources().ToList();
+            if (all.Count == 0) throw new Exception("枚举不到任何 TWAIN 数据源（驱动没装好或扫描仪没开机）");
+            DataSource pick = null;
+            if (!string.IsNullOrEmpty(wantedName))
+            {
+                pick = all.FirstOrDefault(x => string.Equals(x.Name, wantedName, StringComparison.OrdinalIgnoreCase));
+                if (pick == null) Log.W("[twain] 配置的「" + wantedName + "」不在列表里，改用列表第一台");
+            }
+            if (pick == null) pick = all[0];
+            return pick;
+        }
+
+        // TWAIN 没有 ScandAll 那种 profile 概念：这两个方法只为接口对齐
+        public string[] ListProfiles() { return new string[0]; }
+        public void LoadProfile(string name) { }
+
+        // ---------------- 参数 ----------------
+        public void ApplyProfileXml(string xml) { profileXml = xml; }
+        public void SetJPEGQuality(int rate1to7) { jpegQuality = Math.Max(1, Math.Min(7, rate1to7)); }
+
+        void PushCustomDsData(DataSource ds)
+        {
+            if (string.IsNullOrEmpty(profileXml)) { Log.W("[twain] 没有待下发的 .dsi，跳过"); return; }
+            byte[] xml = Encoding.UTF8.GetBytes(profileXml);
+            // 驱动对 InfoLength/结尾 0/内存标志比较挑，几种组合都试一遍，谁成功用谁（成功即返回）
+            var tries = new[] {
+                new { Nul = false, Flags = 0x0042u },   // MOVEABLE|ZEROINIT，不带结尾 0
+                new { Nul = true,  Flags = 0x0042u },
+                new { Nul = false, Flags = 0x0002u },   // 纯 MOVEABLE
+                new { Nul = true,  Flags = 0x0002u }
+            };
+            ReturnCode last = ReturnCode.Failure;
+            foreach (var t in tries)
+            {
+                int len = xml.Length + (t.Nul ? 1 : 0);
+                IntPtr h = GlobalAlloc(t.Flags, (UIntPtr)(uint)len);
+                if (h == IntPtr.Zero) { Log.W("[twain] GlobalAlloc 失败"); continue; }
+                IntPtr p = GlobalLock(h);
+                Marshal.Copy(xml, 0, p, xml.Length);
+                if (t.Nul) Marshal.WriteByte(p, xml.Length, 0);
+                GlobalUnlock(h);
+                var cds = new TWCustomDSData { InfoLength = (uint)len, hData = h };
+                var rc = ds.DGControl.CustomDSData.Set(cds);
+                Log.W("[twain] CUSTOMDSDATA 尝试 len=" + len + " nul=" + t.Nul + " flags=0x" + t.Flags.ToString("X") + " → " + rc);
+                if (rc == ReturnCode.Success)
+                {
+                    Log.W("[twain] 已用 CUSTOMDSDATA 下发 " + xml.Length + " 字节（不写 C:\\ProgramData）");
+                    return;
+                }
+                last = rc;
+                GlobalFree(h);
+            }
+            throw new Exception("下发 .dsi（DAT_CUSTOMDSDATA）失败：" + last);
+        }
+
+        // ---------------- 扫描 ----------------
+        // 自检用：不启动扫描，只把 .dsi 下发一次，返回结果字符串
+        public string PushCustomDsDataForTest()
+        {
+            EnsureSession();
+            var ds = PickSource();
+            var rc = ds.Open();
+            if (rc != ReturnCode.Success) return "open source failed: " + rc;
+            try { PushCustomDsData(ds); return "ok"; }
+            catch (Exception ex) { return "failed: " + ex.Message; }
+            finally { try { ds.Close(); } catch { } }
+        }
+
+        public void BatchScan(string tmpFolder, IntPtr hwnd)
+        {
+            EnsureSession();
+            Directory.CreateDirectory(tmpFolder);
+            var ds = PickSource();
+            var rc = ds.Open();
+            if (rc != ReturnCode.Success) throw new Exception("打开数据源失败：" + rc + "（" + ds.Name + "）");
+            src = ds;
+            int seq = 0;
+            bool done = false;
+            EventHandler<DataTransferredEventArgs> onData = null;
+            EventHandler<TransferReadyEventArgs> onReady = null;
+            EventHandler onDisabled = null;
+            try
+            {
+                PushCustomDsData(ds);
+                try { ds.CapImageXferMech.Set(XferMech.Native); } catch (Exception ex) { Log.W("[twain] 设 native 传输失败（用驱动默认）：" + ex.Message); }
+
+                onData = (o, e) =>
+                {
+                    try
+                    {
+                        seq++;
+                        string path = Path.Combine(tmpFolder, seq.ToString("0000") + ".jpg");
+                        SaveDib(e.NativeData, path);
+                        Log.W("[twain] 收到第 " + seq + " 页 → " + Path.GetFileName(path));
+                    }
+                    catch (Exception ex) { Log.W("[twain] 存图失败：" + ex.Message); }
+                };
+                onReady = (o, e) => { };   // 不主动 CancelAll：让驱动按 41044/续纸逻辑走
+                onDisabled = (o, e) => { done = true; };
+
+                session.DataTransferred += onData;
+                session.TransferReady += onReady;
+                session.SourceDisabled += onDisabled;
+
+                rc = ds.Enable(SourceEnableMode.NoUI, false, hwnd);
+                if (rc != ReturnCode.Success) throw new Exception("启动扫描失败：" + rc);
+                Log.W("[twain] 已启用扫描仪（NoUI）");
+
+                var sw = Stopwatch.StartNew();
+                while (!done)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(15);
+                    if (sw.Elapsed.TotalMinutes > 30) throw new Exception("扫描超时（30 分钟）");
+                }
+                Log.W("[twain] 驱动已结束本批，共 " + seq + " 页");
+            }
+            finally
+            {
+                if (onData != null) session.DataTransferred -= onData;
+                if (onReady != null) session.TransferReady -= onReady;
+                if (onDisabled != null) session.SourceDisabled -= onDisabled;
+                try { ds.Close(); } catch { }
+                src = null;
+            }
+        }
+
+        // ---------------- 驱动设置界面 ----------------
+        public void ShowDriverDialog(IntPtr hwnd)
+        {
+            EnsureSession();
+            var ds = PickSource();
+            var rc = ds.Open();
+            if (rc != ReturnCode.Success) throw new Exception("打开数据源失败：" + rc);
+            try
+            {
+                PushCustomDsData(ds);
+                bool done = false;
+                EventHandler onDisabled = (o, e) => { done = true; };
+                session.SourceDisabled += onDisabled;
+                try
+                {
+                    rc = ds.Enable(SourceEnableMode.ShowUIOnly, false, hwnd);
+                    if (rc != ReturnCode.Success) throw new Exception("打开驱动界面失败：" + rc);
+                    var sw = Stopwatch.StartNew();
+                    while (!done && sw.Elapsed.TotalMinutes < 30) { Application.DoEvents(); Thread.Sleep(20); }
+                }
+                finally { session.SourceDisabled -= onDisabled; }
+            }
+            finally { try { ds.Close(); } catch { } }
+        }
+
+        // ---------------- 取图：DIB → JPEG ----------------
+        void SaveDib(IntPtr dib, string path)
+        {
+            if (dib == IntPtr.Zero) { Log.W("[twain] 收到的图像数据为空"); return; }
+            int q = 40 + (jpegQuality - 1) * 9;               // 1..7 → 40..94
+            using (var bmp = DibToBitmap(dib))
+            {
+                var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+                using (var ep = new EncoderParameters(1))
+                {
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                    bmp.Save(path, codec, ep);
+                }
+            }
+        }
+
+        static Bitmap DibToBitmap(IntPtr dib)
+        {
+            int hdrSize = Marshal.ReadInt32(dib, 0);
+            int width = Marshal.ReadInt32(dib, 4);
+            int h = Marshal.ReadInt32(dib, 8);
+            int bitCount = (ushort)Marshal.ReadInt16(dib, 14);
+            int clrUsed = Marshal.ReadInt32(dib, 32);
+            int dpiX = (int)Math.Round(Marshal.ReadInt32(dib, 24) * 0.0254);
+            int dpiY = (int)Math.Round(Marshal.ReadInt32(dib, 28) * 0.0254);
+
+            int stride = ((width * bitCount + 31) / 32) * 4;
+            int palEntries = bitCount <= 8 ? (clrUsed > 0 ? clrUsed : 1 << bitCount) : 0;
+            IntPtr bits = new IntPtr(dib.ToInt64() + hdrSize + palEntries * 4);
+            PixelFormat pf = bitCount == 32 ? PixelFormat.Format32bppRgb
+                           : bitCount == 24 ? PixelFormat.Format24bppRgb
+                           : bitCount == 8 ? PixelFormat.Format8bppIndexed
+                           : PixelFormat.Format1bppIndexed;
+            var bmp = new Bitmap(width, Math.Abs(h), stride, pf, bits);
+            if (bitCount <= 8)
+            {
+                var pal = bmp.Palette;
+                int n = Math.Min(256, Math.Max(2, palEntries));
+                for (int i = 0; i < n; i++)
+                {
+                    int b = Marshal.ReadByte(dib, hdrSize + i * 4);
+                    int g = Marshal.ReadByte(dib, hdrSize + i * 4 + 1);
+                    int r = Marshal.ReadByte(dib, hdrSize + i * 4 + 2);
+                    pal.Entries[i] = Color.FromArgb(r, g, b);
+                }
+                bmp.Palette = pal;
+            }
+            if (h > 0) bmp.RotateFlip(RotateFlipType.RotateNoneFlipY);   // 正高度 = 自底向上
+            // DIB 头里的分辨率没被 Bitmap 带过来，必须显式设置，否则一律是 96dpi
+            try { if (dpiX > 0 && dpiY > 0) bmp.SetResolution(dpiX, dpiY); } catch { }
+            return bmp;
+        }
+    }
+}
