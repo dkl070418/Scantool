@@ -8,6 +8,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using NTwain;
 using NTwain.Data;
@@ -72,7 +73,9 @@ static class NtProbe
                     string path = Path.Combine(outDir, "nt-" + saved.ToString("00") + ".jpg");
                     if (e.NativeData != IntPtr.Zero)
                     {
-                        using (var bmp = Image.FromHbitmap(e.NativeData))
+                        // TWAIN native 传输给的是 DIB（BITMAPINFOHEADER + 调色板 + 像素），不是 HBITMAP
+                        int bitCount, pxW, pxH;
+                        using (var bmp = DibToBitmap(e.NativeData, out bitCount, out pxW, out pxH))
                         {
                             var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
                             using (var ep = new EncoderParameters(1))
@@ -80,7 +83,7 @@ static class NtProbe
                                 ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
                                 bmp.Save(path, codec, ep);
                             }
-                            Console.WriteLine("  → native " + path + " " + bmp.Width + "x" + bmp.Height);
+                            Console.WriteLine("  → native DIB " + path + "  " + pxW + "x" + pxH + "  " + bitCount + "bpp");
                         }
                     }
                     else if (e.MemoryData != null && e.MemoryData.Length > 0)
@@ -88,16 +91,31 @@ static class NtProbe
                         File.WriteAllBytes(path, e.MemoryData);
                         Console.WriteLine("  → memory " + path + " " + e.MemoryData.Length + " 字节");
                     }
-                    else
+                    else if (!string.IsNullOrEmpty(e.FileDataPath))
                     {
-                        Console.WriteLine("  → 其它数据传输类型：" + (e.FileDataPath ?? "<null>"));
-                        if (!string.IsNullOrEmpty(e.FileDataPath)) File.Copy(e.FileDataPath, path, true);
+                        File.Copy(e.FileDataPath, path, true);
+                        Console.WriteLine("  → file " + path);
                     }
+                    else Console.WriteLine("  → 未知传输类型（NativeData/MemoryData/FileDataPath 都空）");
                 }
                 catch (Exception ex) { Console.WriteLine("  存图失败：" + ex.Message); }
             };
 
+            // 扫够页数就让驱动结束，避免它一直等续纸
+            session.TransferReady += (s, e) =>
+            {
+                if (saved >= maxPages) { e.CancelAll = true; Console.WriteLine("  [transferready] 已达到页数上限，CancelAll"); }
+            };
+
             if (!doScan) { Console.WriteLine("只读模式结束（不启用扫描仪，避免无纸时卡住）"); ds.Close(); return 0; }
+
+            // 尽量明确：彩色 + 200dpi（DIB 就固定 24bpp，省得处理调色板）
+            try { ds.CapImagePixelType.Set(PixelType.RGB); Console.WriteLine("已设 ICAP_PIXELTYPE=RGB"); }
+            catch (Exception ex) { Console.WriteLine("设 PIXELTYPE 失败（继续）：" + ex.Message); }
+            try { ds.CapImageXResolution.Set(200); ds.CapImageYResolution.Set(200); Console.WriteLine("已设 DPI=200"); }
+            catch (Exception ex) { Console.WriteLine("设 DPI 失败（继续）：" + ex.Message); }
+
+            try { Console.WriteLine("ADF 有纸 = " + ds.CapFeederLoaded.GetCurrent()); } catch (Exception ex) { Console.WriteLine("读 ADF 状态失败：" + ex.Message); }
 
             bool done = false;
             session.SourceDisabled += (s, e) => { done = true; Console.WriteLine("  [source disabled]"); };
@@ -107,7 +125,7 @@ static class NtProbe
             if (rc != ReturnCode.Success) return 1;
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (!done && saved < maxPages && sw.Elapsed.TotalSeconds < 120)
+            while (!done && saved < maxPages && sw.Elapsed.TotalSeconds < 40)
             {
                 Application.DoEvents();
                 System.Threading.Thread.Sleep(20);
@@ -121,5 +139,39 @@ static class NtProbe
             try { session.Close(); } catch { }
             form.Dispose();
         }
+    }
+
+    // TWAIN native 传输的数据是 DIB：BITMAPINFOHEADER + 调色板 + 像素（高度为正表示自底向上）
+    static Bitmap DibToBitmap(IntPtr dib, out int bitCount, out int width, out int height)
+    {
+        int hdrSize = Marshal.ReadInt32(dib, 0);
+        width = Marshal.ReadInt32(dib, 4);
+        int h = Marshal.ReadInt32(dib, 8);
+        bitCount = (ushort)Marshal.ReadInt16(dib, 14);
+        int clrUsed = Marshal.ReadInt32(dib, 32);
+        int stride = ((width * bitCount + 31) / 32) * 4;
+        int palEntries = bitCount <= 8 ? (clrUsed > 0 ? clrUsed : 1 << bitCount) : 0;
+        IntPtr bits = new IntPtr(dib.ToInt64() + hdrSize + palEntries * 4);
+        PixelFormat pf = bitCount == 32 ? PixelFormat.Format32bppRgb
+                       : bitCount == 24 ? PixelFormat.Format24bppRgb
+                       : bitCount == 8 ? PixelFormat.Format8bppIndexed
+                       : PixelFormat.Format1bppIndexed;
+        var bmp = new Bitmap(width, Math.Abs(h), stride, pf, bits);
+        if (bitCount <= 8)
+        {
+            var pal = bmp.Palette;
+            int n = Math.Min(256, Math.Max(2, palEntries));
+            for (int i = 0; i < n; i++)
+            {
+                int b = Marshal.ReadByte(dib, hdrSize + i * 4);
+                int g = Marshal.ReadByte(dib, hdrSize + i * 4 + 1);
+                int r = Marshal.ReadByte(dib, hdrSize + i * 4 + 2);
+                pal.Entries[i] = Color.FromArgb(r, g, b);
+            }
+            bmp.Palette = pal;
+        }
+        if (h > 0) bmp.RotateFlip(RotateFlipType.RotateNoneFlipY);
+        height = Math.Abs(h);
+        return bmp;
     }
 }
