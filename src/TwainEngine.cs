@@ -33,6 +33,8 @@ namespace ScandTool
 
         TwainSession session;
         DataSource src;
+        bool srcOpen;                 // 数据源是否已打开（保持打开，避免 DLL 提前卸载）
+        bool srcEnabled;              // 数据源是否处于 Enable 状态（没启用时调 ForceStepDown 会 AV）
         string wantedName = "";
         int jpegQuality = 7;          // 1..7，跟界面上「JPG 画质」一致
         string profileXml;            // 待下发的 .dsi 内容（MaterializeProfile 给的）
@@ -59,6 +61,7 @@ namespace ScandTool
 
         public void Exit()
         {
+            CloseSourceQuietly();
             try { if (session != null) session.Close(); } catch (Exception ex) { Log.W("[twain] 关闭会话失败：" + ex.Message); }
             session = null;
             src = null;
@@ -67,6 +70,41 @@ namespace ScandTool
         void EnsureSession()
         {
             if (session == null) throw new Exception("TWAIN 会话未初始化");
+        }
+
+        // 取一个"已打开"的数据源：同一个会话里重复使用，不再每批 Open/Close。
+        // 原因（2026-11-27 实测）：每批 Close 会让 fjictwin.dll 在驱动线程还没收尾时被卸载，
+        // 开盖中断之后过几十秒必崩 0xC0000005（faulting module = fjictwin.dll_unloaded）。
+        DataSource EnsureSource()
+        {
+            EnsureSession();
+            var want = PickSource();
+            if (src != null && srcOpen && string.Equals(src.Name, want.Name, StringComparison.OrdinalIgnoreCase))
+                return src;
+            CloseSourceQuietly();
+            var rc = want.Open();
+            if (rc != ReturnCode.Success) throw new Exception("打开数据源失败：" + DescribeError(rc) + "（" + want.Name + "）");
+            src = want;
+            srcOpen = true;
+            srcEnabled = false;
+            Log.W("[twain] 已打开数据源：" + want.Name + "（会话内保持打开）");
+            return src;
+        }
+
+        // 关数据源前先让驱动停下来（ForceStepDown + 等待），避免 DLL 卸载竞态
+        void CloseSourceQuietly()
+        {
+            if (src == null) return;
+            if (srcEnabled)
+            {
+                try { session.ForceStepDown(2); } catch { }
+                srcEnabled = false;
+                Thread.Sleep(1200);
+            }
+            try { if (srcOpen) src.Close(); } catch (Exception ex) { Log.W("[twain] 关闭数据源异常（忽略）：" + ex.Message); }
+            Log.W("[twain] 数据源已关闭");
+            src = null;
+            srcOpen = false;
         }
 
         // ---------------- 数据源 ----------------
@@ -175,28 +213,22 @@ namespace ScandTool
         // 自检用：不启动扫描，只把 .dsi 下发一次，返回结果字符串
         public string PushCustomDsDataForTest()
         {
-            EnsureSession();
-            var ds = PickSource();
-            var rc = ds.Open();
-            if (rc != ReturnCode.Success) return "open source failed: " + rc;
-            try { PushCustomDsData(ds); return "ok"; }
+            try { var ds = EnsureSource(); PushCustomDsData(ds); return "ok"; }
             catch (Exception ex) { return "failed: " + ex.Message; }
-            finally { try { ds.Close(); } catch { } }
         }
 
         public void BatchScan(string tmpFolder, IntPtr hwnd)
         {
             EnsureSession();
             Directory.CreateDirectory(tmpFolder);
-            var ds = PickSource();
-            var rc = ds.Open();
-            if (rc != ReturnCode.Success) throw new Exception("打开数据源失败：" + rc + "（" + ds.Name + "）");
-            src = ds;
+            var ds = EnsureSource();
             int seq = 0;
             bool done = false;
+            bool aborted = false;
             EventHandler<DataTransferredEventArgs> onData = null;
             EventHandler<TransferReadyEventArgs> onReady = null;
             EventHandler onDisabled = null;
+            EventHandler<TransferErrorEventArgs> onError = null;
             try
             {
                 PushCustomDsData(ds);
@@ -214,14 +246,17 @@ namespace ScandTool
                     catch (Exception ex) { Log.W("[twain] 存图失败：" + ex.Message); }
                 };
                 onReady = (o, e) => { };   // 不主动 CancelAll：让驱动按 41044/续纸逻辑走
-                onDisabled = (o, e) => { done = true; };
+                onDisabled = (o, e) => { done = true; srcEnabled = false; };
+                onError = (o, e) => { aborted = true; Log.W("[twain] 驱动报错：" + DescribeError(e.ReturnCode)); };
 
                 session.DataTransferred += onData;
                 session.TransferReady += onReady;
                 session.SourceDisabled += onDisabled;
+                session.TransferError += onError;
 
-                rc = ds.Enable(SourceEnableMode.NoUI, false, hwnd);
-                if (rc != ReturnCode.Success) throw new Exception("启动扫描失败：" + rc);
+                var rc = ds.Enable(SourceEnableMode.NoUI, false, hwnd);
+                if (rc != ReturnCode.Success) throw new Exception("启动扫描失败：" + DescribeError(rc));
+                srcEnabled = true;
                 Log.W("[twain] 已启用扫描仪（NoUI）");
 
                 var sw = Stopwatch.StartNew();
@@ -229,7 +264,7 @@ namespace ScandTool
                 {
                     Application.DoEvents();
                     Thread.Sleep(15);
-                    if (sw.Elapsed.TotalMinutes > 30) throw new Exception("扫描超时（30 分钟）");
+                    if (sw.Elapsed.TotalMinutes > 30) { aborted = true; throw new Exception("扫描超时（30 分钟）"); }
                 }
                 Log.W("[twain] 驱动已结束本批，共 " + seq + " 页");
             }
@@ -238,8 +273,32 @@ namespace ScandTool
                 if (onData != null) session.DataTransferred -= onData;
                 if (onReady != null) session.TransferReady -= onReady;
                 if (onDisabled != null) session.SourceDisabled -= onDisabled;
-                try { ds.Close(); } catch { }
-                src = null;
+                if (onError != null) session.TransferError -= onError;
+
+                // 中途被打断（开盖/卡纸/取消）时，先把驱动按下去再让后面的流程继续
+                if (srcEnabled)
+                {
+                    // 只有"还处于启用状态"时才按下去；没启用时调这个会 AV（实测）
+                    try { session.ForceStepDown(2); } catch (Exception ex) { Log.W("[twain] ForceStepDown 失败（忽略）：" + ex.Message); }
+                    srcEnabled = false;
+                    Thread.Sleep(800);
+                }
+                // 故意不 ds.Close()：每批都关会让 fjictwin.dll 在驱动线程还没收尾时被卸载，
+                // 表现为"扫完几十秒后突然 0xC0000005"（2026-11-27 实测，开盖中断时必现）。
+            }
+        }
+
+        // TWAIN 返回码翻成人话
+        static string DescribeError(ReturnCode rc)
+        {
+            switch (rc)
+            {
+                case ReturnCode.Cancel: return "被取消（开盖 / 卡纸 / 纸道无纸 / 用户取消）";
+                case ReturnCode.Failure: return "失败（驱动报错，通常是开盖、卡纸或设备忙）";
+                case ReturnCode.Busy: return "设备忙（上一次扫描还没结束）";
+                case ReturnCode.ScannerLocked: return "扫描仪被锁定（盖子打开 / 设备忙）";
+                case ReturnCode.CheckStatus: return "需要检查状态（继续扫描？）";
+                default: return rc.ToString();
             }
         }
 
@@ -247,25 +306,27 @@ namespace ScandTool
         public void ShowDriverDialog(IntPtr hwnd)
         {
             EnsureSession();
-            var ds = PickSource();
-            var rc = ds.Open();
-            if (rc != ReturnCode.Success) throw new Exception("打开数据源失败：" + rc);
+            var ds = EnsureSource();          // 复用已打开的数据源，不在这里 Open/Close
+            PushCustomDsData(ds);
+            bool done = false;
+            bool ok = false;
+            EventHandler onDisabled = (o, e) => { done = true; };
+            session.SourceDisabled += onDisabled;
             try
             {
-                PushCustomDsData(ds);
-                bool done = false;
-                EventHandler onDisabled = (o, e) => { done = true; };
-                session.SourceDisabled += onDisabled;
-                try
-                {
-                    rc = ds.Enable(SourceEnableMode.ShowUIOnly, false, hwnd);
-                    if (rc != ReturnCode.Success) throw new Exception("打开驱动界面失败：" + rc);
-                    var sw = Stopwatch.StartNew();
-                    while (!done && sw.Elapsed.TotalMinutes < 30) { Application.DoEvents(); Thread.Sleep(20); }
-                }
-                finally { session.SourceDisabled -= onDisabled; }
+                var rc = ds.Enable(SourceEnableMode.ShowUIOnly, false, hwnd);
+                if (rc != ReturnCode.Success) throw new Exception("打开驱动界面失败：" + DescribeError(rc));
+                srcEnabled = true;
+                var sw = Stopwatch.StartNew();
+                while (!done && sw.Elapsed.TotalMinutes < 30) { Application.DoEvents(); Thread.Sleep(20); }
+                ok = true;
             }
-            finally { try { ds.Close(); } catch { } }
+            finally
+            {
+                session.SourceDisabled -= onDisabled;
+                // 界面关掉后也要把数据源按下来，但保持打开（避免 fjictwin.dll 卸载竞态）
+                if (srcEnabled) { srcEnabled = false; try { session.ForceStepDown(2); } catch { } Thread.Sleep(600); }
+            }
         }
 
         // ---------------- 取图：DIB → JPEG ----------------
