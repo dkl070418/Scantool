@@ -1,0 +1,20 @@
+# 编译产物
+*.exe
+*.pdb
+*.obj
+
+# 运行期状态（不该进版本库）
+logs/
+backup/
+caps/
+staging/
+staging-recover/
+config/config.ini
+
+# 临时/诊断
+*.tmp
+_*.png
+*.log
+
+test-output/
+
