@@ -113,3 +113,23 @@ backup\            驱动配置备份 / 模板备份 / 旧 exe 备份
 notes\             文档（00-总览与经验.md 是主文档，04 是驱动升级记录）
 tools\             测试脚本 + build.ps1
 ```
+
+## 扫描引擎（2026-11-27 起）
+
+现在有两种引擎，由 `config/config.ini` 的 `Engine=` 选择：
+
+| Engine | 需要装什么 | 说明 |
+|---|---|---|
+| `twain`（默认） | **只要 PaperStream IP (TWAIN) 驱动** | 直接当 TWAIN 客户端打开 `Fjic4800.ds`；参数用 `DAT_CUSTOMDSDATA` 把 `.dsi` 整份交给驱动；取图走 native 传输自己存 JPEG。**不写 `C:\ProgramData`，不需要 ScandAll PRO** |
+| `scandall` | 还要装 ScandAll PRO | 老路子（反射调 `PFU.ScandAllPRO.dll`），保留作退路 |
+
+- **单文件运行**：TWAIN 库 `NTwain.dll`（MIT，152 KB）已经以嵌入资源塞进 `ScandTool.exe`，启动时从内存加载
+  （日志 `[asm] 从嵌入资源加载 NTwain.dll`）。发出去仍然只有一个 exe。
+- TWAIN 模式下「自动结束 ScandAll」会自动勾掉并置灰；「深度复位」照旧有效（结束 `FJTWMKIC` 并重建，卡住时用它）。
+- 自检：`ScandTool.exe --selftest twain`（不需要纸）→ 开 DSM、列数据源、下发 `base.dsi`，结果写 `logs\selftest.txt`。
+
+### 想彻底不用 ScandAll PRO
+
+1. 确认 `Engine=twain`；
+2. 卸载 ScandAll PRO（`C:\ProgramData\ScandAllPRO\public_profiles` 也可以删，工具不再读它）；
+3. 只保留 PaperStream IP (TWAIN) 驱动即可。
