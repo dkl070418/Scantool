@@ -129,7 +129,7 @@ tools\             测试脚本 + build.ps1
   （日志 `[asm] 从嵌入资源加载 NTwain.dll`）。发出去仍然只有一个 exe。
 - TWAIN 模式下「自动结束 ScandAll」会自动勾掉并置灰；「深度复位」照旧有效（结束 `FJTWMKIC` 并重建，卡住时用它）。
 - 自检：`ScandTool.exe --selftest twain`（不需要纸）→ 开 DSM、列数据源、下发 `base.dsi`，结果写 `logs\selftest.txt`。
-- **扫描仪列表只留富士通**：config.ini 的 ScannerFilter（默认 FUJITSU;fi-;PaperStream，分号分隔，命中产品名/厂商/系列任一；留空=列出全部）。本机另装的平板（Uniscan）等不会出现在「选择扫描仪」里；过滤命中不到任何设备时会自动回退为全部。
+- **扫描仪列表只留富士通**：config.ini 的 ScannerFilter（默认 FUJITSU;fi-;PaperStream，分号分隔，命中产品名/厂商/系列任一；留空=列出全部）。本机另装的平板（Uniscan）等不会出现在「选择扫描仪」里；过滤命中不到任何设备时**不会**回退（默认严格，直接报「没有检测到 fi 系列扫描仪」；要放开回退把 `config.ini` 的 `ScannerFilterFallback` 设为 1）。
 
 ### 想彻底不用 ScandAll PRO
 

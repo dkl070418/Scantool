@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.6";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.7";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -711,7 +711,8 @@ namespace ScandTool
         string[] ListProfiles();
         void LoadProfile(string name);
         string[] ListScanners(IntPtr hwnd);
-        void SetFilter(string keywords);           // 数据源关键字过滤（只留 fi 系列那类高速机）；ScandAll 版忽略
+        void SetFilter(string keywords);                                           // 数据源关键字过滤（只留 fi 系列那类高速机）；ScandAll 版忽略
+        void SetFilter(string keywords, bool allowFallback);                       // 过滤器没匹配到时是否回退为全部（默认不回退）
         void SetScannerName(string name);
         string GetScannerNameRaw();
         void SetJPEGQuality(int rate1to7);
@@ -726,6 +727,7 @@ namespace ScandTool
         public string EngineName { get { return "ScandAll PRO API"; } }
         public void ApplyProfileXml(string xml) { }     // ScandAll 版靠 public_profiles 里的 .ini/.dsi，不需要单独下发
         public void SetFilter(string keywords) { }      // ScandAll 的 GetScannerList 本来就只返回它认得的机器
+        public void SetFilter(string keywords, bool allowFallback) { }
 
         public void Init()
         {
@@ -1735,7 +1737,7 @@ namespace ScandTool
             try
             {
                 scanner = CreateEngine();
-                scanner.SetFilter(cfg.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"));
+                scanner.SetFilter(cfg.Get("ScannerFilter", "FUJITSU;fi-;PaperStream"), cfg.GetInt("ScannerFilterFallback", 0) == 1);
                 scanner.Init(); apiReady = true;
                 AddLog("扫描引擎：" + scanner.EngineName);
                 var profs = scanner.ListProfiles();
@@ -1827,7 +1829,7 @@ namespace ScandTool
                 var list = scanner.ListScanners(Handle);
                 if (list == null || list.Length == 0)
                 {
-                    if (log) AddLog("没有检测到扫描仪（请确认已开机、ScandAll 未占用）。");
+                    if (log) AddLog("没有检测到 fi 系列扫描仪：请确认高速扫描仪已开机、USB 已连接。其它品牌/平板设备已按 ScannerFilter 排除，不会被误用。");
                     return;
                 }
                 string saved = cfg.Get("Scanner", "");
@@ -1854,7 +1856,7 @@ namespace ScandTool
             catch (Exception ex) { AddLog("枚举扫描仪失败：" + Scanner.Describe(ex)); return; }
             if (list == null || list.Length == 0)
             {
-                MessageBox.Show("没有检测到扫描仪。\n请确认扫描仪已开机，且 ScandAll PRO 未占用。", "选择扫描仪",
+                MessageBox.Show("没有检测到 fi 系列扫描仪。\n\n请确认高速扫描仪已开机、USB 已连接。\n本机的其它品牌/平板设备已按 ScannerFilter 排除，不会被误用。", "选择扫描仪",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -2129,7 +2131,7 @@ namespace ScandTool
             scanner.SetJPEGQuality(jq);
             Ui(() => AddLog("[4] 枚举扫描仪（owner hwnd=" + hwndOwner + "）"));
             var list = scanner.ListScanners(hwndOwner);
-            if (list == null || list.Length == 0) throw new Exception("枚举不到扫描仪（返回空）。请确认扫描仪已开机。");
+            if (list == null || list.Length == 0) throw new Exception("枚举不到 fi 系列扫描仪（按 ScannerFilter 过滤后为空）。请确认高速扫描仪已开机；其它品牌设备不会被自动选用。");
             string want = cfg.Get("Scanner", "");
             string pick = list[0];
             if (!string.IsNullOrEmpty(want))

@@ -109,11 +109,16 @@ namespace ScandTool
         // （本机还装着 Uniscan 平板、甚至别的厂商的 DS），旧 ScandAll 版只返回它自己认得的机器。
         // 过滤器来自 config.ini 的 ScannerFilter（分号分隔关键字，命中产品名/厂商/系列任一即可）。
         string filter = "FUJITSU;fi-;PaperStream";
+        bool fallbackWhenEmpty;        // 默认 false：宁可报"没检测到"，也不能偷偷改用别家设备（平板）
 
-        public void SetFilter(string keywords)
+        public void SetFilter(string keywords) { SetFilter(keywords, false); }
+
+        public void SetFilter(string keywords, bool allowFallback)
         {
             filter = keywords == null ? "" : keywords.Trim();
-            Log.W("[twain] 数据源过滤器 = " + (filter.Length == 0 ? "<不过滤>" : filter));
+            fallbackWhenEmpty = allowFallback;
+            Log.W("[twain] 数据源过滤器 = " + (filter.Length == 0 ? "<不过滤>" : filter) +
+                  "（过滤器没匹配到时" + (allowFallback ? "回退为全部" : "不回退，直接报没检测到") + "）");
         }
 
         bool MatchesFilter(DataSource x)
@@ -129,14 +134,21 @@ namespace ScandTool
         {
             EnsureSession();
             var all = session.GetSources().ToList();
+            if (string.IsNullOrEmpty(filter)) return all;                  // 不过滤：全部列出
             var hit = all.Where(MatchesFilter).ToList();
-            if (hit.Count == 0)
-            {
-                if (all.Count > 0) Log.W("[twain] 过滤器「" + filter + "」没匹配到任何数据源，回退为全部 " + all.Count + " 个");
-                hit = all;
-            }
             var excluded = all.Where(x => !hit.Contains(x)).Select(x => x.Name).ToList();
             if (excluded.Count > 0) Log.W("[twain] 已按过滤器排除：" + string.Join(" | ", excluded.ToArray()));
+            if (hit.Count == 0 && all.Count > 0)
+            {
+                if (fallbackWhenEmpty)
+                {
+                    Log.W("[twain] 过滤器「" + filter + "」没匹配到，按配置（ScannerFilterFallback=1）回退为全部 " + all.Count + " 个");
+                    return all;
+                }
+                // 严格模式：fi 系列不在（关机/没插）时，绝不偷偷改用平板等别家设备
+                Log.W("[twain] ⚠ 没匹配到「" + filter + "」的扫描仪（当前可见：" + string.Join(" | ", all.Select(x => x.Name).ToArray()) +
+                      "）—— 不会自动改用别家设备，请检查高速扫描仪是否开机");
+            }
             return hit;
         }
 
