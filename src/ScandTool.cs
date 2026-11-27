@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.5";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.6";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -1004,10 +1004,23 @@ namespace ScandTool
             ContextMenuStrip = menu;
         }
 
+        bool conflict;
+        public bool Conflict
+        {
+            get { return conflict; }
+            set { conflict = value; ApplyBackColor(); }
+        }
+
+        void ApplyBackColor()
+        {
+            BackColor = conflict ? Color.FromArgb(255, 205, 205)
+                      : typingMode ? Color.FromArgb(255, 255, 224) : Color.White;
+        }
+
         void SetTyping(bool on)
         {
             typingMode = on;
-            BackColor = on ? Color.FromArgb(255, 255, 224) : Color.White;
+            ApplyBackColor();
             if (on) Log.W("[hotkey] 录入框切到手动输入");
             if (Focused) SelectAll(); else Focus();
         }
@@ -1146,7 +1159,8 @@ namespace ScandTool
         ToolTip tipHint = new ToolTip();
         HotkeyBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide;
         readonly Dictionary<int, string> hkRegistered = new Dictionary<int, string>();   // id → 实际注册成功的键位
-        Form frmHkTest;                                                                  // 「热键测试」对话框
+        string lastBadHotkeys;                                                          // 上次的冲突汇总（用于去重日志）
+
         Button btnHkApply;
         bool hkArmed;
         const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005, HK_HIDE = 0x9006;
@@ -1168,7 +1182,7 @@ namespace ScandTool
 
         public MainForm()
         {
-            Text = "扫描控制台  —  fi-7460";
+            Text = "扫描控制台";
             // 标题栏/任务栏图标跟 exe 内嵌图标保持一致（不设就退回 WinForms 那个彩色方块默认图标）
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
             catch (Exception ex) { Log.W("[ui] 设置窗口图标失败：" + ex.Message); }
@@ -1295,9 +1309,9 @@ namespace ScandTool
             btnDriver.Click += BtnDriver_Click;
             Controls.Add(btnDriver);
 
-            lblScanner = new Label { Text = "当前扫描仪：", Left = 416, Top = 400, Width = 200, Height = 18, AutoSize = false, AutoEllipsis = true, Font = new Font("Microsoft YaHei UI", 8.25F), ForeColor = Color.FromArgb(95, 95, 95) };
+            lblScanner = new Label { Text = "扫描仪：", Left = 286, Top = 400, Width = 330, Height = 18, AutoSize = false, AutoEllipsis = true, Font = new Font("Microsoft YaHei UI", 8.25F), ForeColor = Color.FromArgb(95, 95, 95) };
             Controls.Add(lblScanner);
-            lblStatus = new Label { Text = "就绪", Left = 12, Top = 400, Width = 360, Height = 18, ForeColor = Color.DarkSlateBlue };
+            lblStatus = new Label { Text = "就绪", Left = 12, Top = 400, Width = 264, Height = 18, ForeColor = Color.DarkSlateBlue };
             Controls.Add(lblStatus);
 
             txtLog = new TextBox { Left = 12, Top = 420, Width = 596, Height = ClientHeight - 432, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
@@ -1443,17 +1457,22 @@ namespace ScandTool
             txtHkHide = new HotkeyBox { Left = 200, Top = 102, Width = 96 };
             p6.Controls.Add(txtHkHide);
 
-            btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 236, Height = 30 };
-            var btnHkTest = new Button { Text = "热键测试", Left = 252, Top = 136, Width = 96, Height = 30 };
-            btnHkTest.Name = "btnHkTest";
-            btnHkTest.Click += (s, e) => RunHotkeyTest();
-            tipHint.SetToolTip(btnHkTest, "真按一下热键，确认系统/别的程序有没有把它拦走（按键精灵这类钩子不会在注册时报冲突）");
-            p6.Controls.Add(btnHkTest);
+            btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 336, Height = 30 };
+            p6.Controls.Add(btnHkApply);
             btnHkApply.Click += (s, e) => ApplyHotkeySettings();
-            foreach (var hb in new[] { txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide })
+            var hkBoxes = new[] {
+                new KeyValuePair<HotkeyBox,int>(txtHkScan, HK_SCAN),
+                new KeyValuePair<HotkeyBox,int>(txtHkVolume, HK_VOLUME),
+                new KeyValuePair<HotkeyBox,int>(txtHkFront, HK_FRONT),
+                new KeyValuePair<HotkeyBox,int>(txtHkEnable, HK_ENABLE),
+                new KeyValuePair<HotkeyBox,int>(txtHkDisable, HK_DISABLE),
+                new KeyValuePair<HotkeyBox,int>(txtHkHide, HK_HIDE)
+            };
+            foreach (var pair in hkBoxes)
             {
+                var hb = pair.Key; int hid = pair.Value;
                 hb.CaptureStarted += (s, e) => HotkeyCaptureBegin();
-                hb.CaptureEnded += (s, e) => HotkeyCaptureEnd();
+                hb.CaptureEnded += (s, e) => { HotkeyCaptureEnd(); ProbeHotkeyBox(hb, hid); };
                 tipHint.SetToolTip(hb, "点进来后直接按下要用的组合键（Ctrl+F1 / PgDn / ScreenLock …）\r\n录入期间全局热键会临时释放，离开输入框自动恢复\r\nEsc 恢复原值；右键可切「手动输入」");
             }
             txtHkScan.Revert = () => Hk("HK_Scan", "PgDn");
@@ -1826,7 +1845,7 @@ namespace ScandTool
         {
             string s = cfg.Get("Scanner", "");
             if (string.IsNullOrEmpty(s)) s = "(未选择)";
-            if (lblScanner != null) lblScanner.Text = "当前扫描仪：" + s;
+            if (lblScanner != null) { lblScanner.Text = "扫描仪：" + s; tipHint.SetToolTip(lblScanner, s); }
         }
 
         // 「扫描仪…」按钮：弹窗选择
@@ -2871,70 +2890,77 @@ namespace ScandTool
             return sb.ToString();
         }
 
-        // 热键测试：8 秒内真按一下，看 WM_HOTKEY 有没有到。能抓出"钩子抢键"这种注册层看不见的冲突。
-        void RunHotkeyTest()
+        // ---- 热键冲突可视化：启动自检 + 录入后即时探测，冲突的输入框底色标红 ----
+        // 探测直接用主窗口句柄 + 独立 id（另起隐藏窗体曾导致输入框丢焦点）
+        IntPtr HkProbeHwnd() { return Handle; }
+
+        // 用独立的隐藏窗体 + 独立 id 去试注册，不干扰当前已注册的键
+        bool HotkeyAvailable(string text, out string why)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("8 秒内请按一下下面任意一个热键（推荐按「启用热键」）：");
-            sb.AppendLine();
-            foreach (var kv in HkRows())
-            {
-                bool reg = hkRegistered.ContainsKey(kv.Key);
-                bool needsArm = kv.Key == HK_SCAN || kv.Key == HK_VOLUME || kv.Key == HK_FRONT;
-                sb.AppendLine("    " + NameOfHk(kv.Key) + "：" + kv.Value + (reg ? "（已注册）" : needsArm && !hkArmed ? "（未注册：全局热键已禁用）" : "（未注册：被占用？）"));
-            }
-            sb.AppendLine();
-            sb.AppendLine("按到就立刻提示成功；没反应说明被别的程序拦走了。");
-
-            using (var dlg = new Form
-            {
-                Text = "热键测试",
-                ClientSize = new Size(470, 300),
-                StartPosition = FormStartPosition.CenterParent,
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                ShowInTaskbar = false,
-                Font = this.Font
-            })
-            {
-                dlg.Controls.Add(new Label { Text = sb.ToString(), Left = 14, Top = 12, Width = 442, Height = 220 });
-                var btnCancel = new Button { Text = "取消", Left = 366, Top = 250, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
-                dlg.Controls.Add(btnCancel);
-                dlg.CancelButton = btnCancel;
-                var timer = new System.Windows.Forms.Timer { Interval = 8000 };
-                timer.Tick += (s2, e2) =>
-                {
-                    timer.Stop();
-                    if (dlg.DialogResult == DialogResult.None) { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); }
-                };
-                frmHkTest = dlg;
-                timer.Start();
-                DialogResult r;
-                try { r = dlg.ShowDialog(this); }
-                finally { timer.Stop(); timer.Dispose(); frmHkTest = null; }
-
-                if (r == DialogResult.OK && dlg.Tag is int)
-                {
-                    string name = NameOfHk((int)dlg.Tag);
-                    AddLog("热键测试：收到「" + name + "」");
-                    MessageBox.Show("收到热键：" + name + "　工作正常。", "热键测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                else
-                {
-                    AddLog("热键测试：8 秒内没有收到任何热键");
-                    MessageBox.Show(
-                        "8 秒内没有收到热键。常见原因：\r\n\r\n" +
-                        "1) 按键精灵 / AutoHotkey / 输入法 用键盘钩子把键拦走了\r\n" +
-                        "   —— 这种情况 RegisterHotKey 不会报冲突，我们只能这样测出来；\r\n" +
-                        "2) 你按的是 扫描/卷号/置顶，而「启用全局热键」没勾（这三键平时不注册）；\r\n" +
-                        "3) 键位被系统、显卡驱动或品牌机热键占用。\r\n\r\n" +
-                        "建议：先关掉按键精灵再测；或换个键位再试。",
-                        "热键测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            }
+            why = "";
+            uint mods, vk;
+            if (!HotkeyApi.TryParse(text, out mods, out vk)) { why = "写法无法识别（写法：Ctrl+F1 / PgDn / ScreenLock）"; return false; }
+            const int PROBE_ID = 0x9FF1;
+            bool ok = HotkeyApi.RegisterHotKey(HkProbeHwnd(), PROBE_ID, mods | HotkeyApi.MOD_NOREPEAT, vk);
+            if (ok) HotkeyApi.UnregisterHotKey(HkProbeHwnd(), PROBE_ID);
+            if (!ok) why = "被系统或别的程序占用（RegisterHotKey 层面）";
+            return ok;
         }
 
+        // 启动 / 启停全局热键 / 应用之后刷新红底
+        void UpdateHotkeyConflictVisual()
+        {
+            try
+            {
+                var bad = new List<string>();
+                // 同一个结果只在首次/变化时记日志，避免反复刷新刷屏
+                MarkHotkeyBox(txtHkScan, HK_SCAN, Hk("HK_Scan", "PgDn"), hkArmed, bad);
+                MarkHotkeyBox(txtHkVolume, HK_VOLUME, Hk("HK_Volume", "PgUp"), hkArmed, bad);
+                MarkHotkeyBox(txtHkFront, HK_FRONT, Hk("HK_Front", "Pause"), hkArmed, bad);
+                MarkHotkeyBox(txtHkEnable, HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"), true, bad);
+                MarkHotkeyBox(txtHkDisable, HK_DISABLE, Hk("HK_Disable", "Alt+F1"), true, bad);
+                MarkHotkeyBox(txtHkHide, HK_HIDE, Hk("HK_Hide", "ScreenLock"), true, bad);
+                string sig = string.Join("|", bad.ToArray());
+                if (sig != lastBadHotkeys)      // 只在结果变化时记，避免反复刷新刷屏
+                {
+                    lastBadHotkeys = sig;
+                    if (bad.Count > 0)
+                        AddLog("⚠ 有 " + bad.Count + " 个全局热键注册失败（被占用，已标红）：" + sig + "　点进对应框按新组合键即可改");
+                    else AddLog("全局热键：全部注册正常");
+                }
+            }
+            catch (Exception ex) { Log.W("[hotkey] 刷新冲突标记失败：" + ex.Message); }
+        }
+
+        void MarkHotkeyBox(HotkeyBox box, int id, string text, bool shouldRegister, List<string> bad)
+        {
+            if (box == null) return;
+            bool conflict = shouldRegister && !hkRegistered.ContainsKey(id);
+            box.Conflict = conflict;
+            if (conflict) bad.Add(text);
+            tipHint.SetToolTip(box, conflict
+                ? "⚠ " + text + " 没注册成功：被系统或别的程序占用\r\n（按键精灵这类键盘钩子不会在这里显示，得真按一下才知道）\r\n点进来按下新组合键即可改；Esc 恢复原值"
+                : "点进来后直接按下要用的组合键（Ctrl+F1 / PgDn / ScreenLock …）\r\n录入期间全局热键会临时释放，离开输入框自动恢复\r\nEsc 恢复原值；右键可切「手动输入」");
+        }
+
+        // 录入一个键位、离开输入框时立刻探测这次改的键
+        void ProbeHotkeyBox(HotkeyBox box, int id)
+        {
+            if (box == null) return;
+            string text = (box.Text ?? "").Trim();
+            if (text.Length == 0) { box.Conflict = false; return; }
+            string cur = "";
+            if (hkRegistered.TryGetValue(id, out cur) && string.Equals(cur, text, StringComparison.OrdinalIgnoreCase))
+            {
+                box.Conflict = false;      // 没改过，不用探测（否则会和自己撞上）
+                return;
+            }
+            string why;
+            bool ok = HotkeyAvailable(text, out why);
+            box.Conflict = !ok;
+            if (!ok) AddLog("⚠ 键位「" + text + "」" + why + "　请换一个，或点「应用」让系统再确认一次");
+            else AddLog("[hotkey] 键位「" + text + "」可用（点「应用」后生效）");
+        }
         // ---- 录入键位期间临时释放全局热键 ----
         // 不释放的话，已经在用的键（PgDn / PgUp / Pause / Ctrl+F1 …）按下时会被系统直接送给本窗口处理，
         // 既录不进输入框，还会顺手触发一次扫描/隐藏窗口。
@@ -2972,6 +2998,7 @@ namespace ScandTool
             RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"));     // 老板键常驻：不受「启用全局热键」勾选影响
             UpdateHotkeyUi();
             ApplyArm(cfg.Get("HK_Armed", "0") == "1", false);
+            UpdateHotkeyConflictVisual();                    // 启动自检：注册失败的键位标红
         }
 
         void ApplyArm(bool on, bool save = true)
@@ -2979,13 +3006,14 @@ namespace ScandTool
             // 状态没变就直接返回：否则已启用时再按一次「启用」会重复注册 → 刷出一堆"注册失败"假警报
             if (on == hkArmed)
             {
-                UpdateHotkeyUi();
+                UpdateHotkeyUi(); UpdateHotkeyConflictVisual();
                 if (save) { cfg.Set("HK_Armed", on ? "1" : "0"); SaveCfg(); }
                 return;
             }
             if (on)
             {
                 var bad = new List<string>();
+                // 同一个结果只在首次/变化时记日志，避免反复刷新刷屏
                 if (!RegHot(HK_SCAN, Hk("HK_Scan", "PgDn"))) bad.Add(Hk("HK_Scan", "PgDn"));
                 if (!RegHot(HK_VOLUME, Hk("HK_Volume", "PgUp"))) bad.Add(Hk("HK_Volume", "PgUp"));
                 if (!RegHot(HK_FRONT, Hk("HK_Front", "Pause"))) bad.Add(Hk("HK_Front", "Pause"));
@@ -3003,7 +3031,7 @@ namespace ScandTool
                 Log.W("[hotkey] 全局热键已禁用");
                 AddLog("全局热键已禁用（" + Hk("HK_Enable", "Ctrl+F1") + " 可再启用）");
             }
-            UpdateHotkeyUi();
+            UpdateHotkeyUi(); UpdateHotkeyConflictVisual();
             if (save) { cfg.Set("HK_Armed", on ? "1" : "0"); SaveCfg(); }
         }
 
@@ -3118,12 +3146,6 @@ namespace ScandTool
             {
                 int id = m.WParam.ToInt32();
                 Log.W("[hotkey] WM_HOTKEY id=" + id);
-                // 「热键测试」窗口开着时，任何热键先当作测试结果，不执行动作
-                if (frmHkTest != null && !frmHkTest.IsDisposed)
-                {
-                    try { frmHkTest.Tag = id; frmHkTest.DialogResult = DialogResult.OK; frmHkTest.Close(); } catch { }
-                    return;
-                }
                 switch (id)
                 {
                     case HK_ENABLE: ApplyArm(true); break;
@@ -3325,7 +3347,7 @@ namespace ScandTool
             }
             cfg.Set("HK_Enable", sEn); cfg.Set("HK_Disable", sDis);
             cfg.Set("HK_Scan", sScan); cfg.Set("HK_Volume", sVol); cfg.Set("HK_Front", sFront); cfg.Set("HK_Hide", sHide);
-            SaveCfg(); UpdateHotkeyUi();
+            SaveCfg(); UpdateHotkeyUi(); UpdateHotkeyConflictVisual();
             Log.W("[hotkey] 键位已更新：" + sScan + "/" + sVol + "/" + sFront + "/" + sEn + "/" + sDis + "/" + sHide);
             AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sHide + " 隐藏 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
         }
