@@ -90,6 +90,18 @@ namespace TwainProbe
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern uint GetModuleFileName(IntPtr mod, StringBuilder sb, uint size);
 
+        // ---- TWAIN 2.x 入口点：App 必须提供 allocate/free/lock/unlock 四个回调 ----
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr TwainAllocFn(uint size);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void TwainFreeFn(IntPtr h);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr TwainLockFn(IntPtr h);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int TwainUnlockFn(IntPtr h);
+
+        static readonly TwainAllocFn epAlloc = size => GlobalAlloc(0x0042, (UIntPtr)size);
+        static readonly TwainFreeFn epFree = h => { GlobalFree(h); };
+        static readonly TwainLockFn epLock = h => GlobalLock(h);
+        static readonly TwainUnlockFn epUnlock = h => { GlobalUnlock(h); return 1; };
+        static readonly List<IntPtr> keepAlive = new List<IntPtr>();
+
         static DsmFn dsm;
         static IntPtr dsmModule;
 
@@ -229,18 +241,20 @@ namespace TwainProbe
                     if (m.ModuleName.IndexOf("twain", StringComparison.OrdinalIgnoreCase) >= 0)
                         Log("已加载模块：" + m.FileName + "  ver=" + m.FileVersionInfo.FileVersion);
 
-                // TWAIN 2.x DSM 要求 App 先登记入口点；不登记时部分 DSM 会直接崩（实测 ACCESS_VIOLATION）
-                IntPtr epBuf = Marshal.AllocHGlobal(64);
-                try
+                // TWAIN 2.x DSM：OPENDSM 之前必须 DAT_ENTRYPOINT/MSG_SET 登记 App 的入口点（含 4 个内存回调）
+                var ep = new TW_ENTRYPOINT
                 {
-                    for (int i = 0; i < 64; i++) Marshal.WriteByte(epBuf, i, 0);
-                    short rce1 = Dsm(DG_CONTROL, DAT_ENTRYPOINT, MSG_GET, epBuf, false);
-                    Log("DAT_ENTRYPOINT MSG_GET rc=" + rce1 + " size=" + Marshal.ReadInt32(epBuf, 0) +
-                        " dsmVer=" + Marshal.ReadInt32(epBuf, 4) + " dsmEntry=" + Marshal.ReadIntPtr(epBuf, 8));
-                    short rce2 = Dsm(DG_CONTROL, DAT_ENTRYPOINT, MSG_SET, epBuf, false);
-                    Log("DAT_ENTRYPOINT MSG_SET rc=" + rce2);
-                }
-                finally { Marshal.FreeHGlobal(epBuf); }
+                    Size = (uint)Marshal.SizeOf(typeof(TW_ENTRYPOINT)),
+                    DSMVersion = 0,
+                    DSMEntry = Marshal.GetFunctionPointerForDelegate(dsm),
+                    Allocate = Marshal.GetFunctionPointerForDelegate(epAlloc),
+                    Free = Marshal.GetFunctionPointerForDelegate(epFree),
+                    Lock = Marshal.GetFunctionPointerForDelegate(epLock),
+                    Unlock = Marshal.GetFunctionPointerForDelegate(epUnlock)
+                };
+                Log("TW_ENTRYPOINT 大小 = " + ep.Size + "，DSMEntry=0x" + ep.DSMEntry.ToString("X8"));
+                short rce2 = DsmStruct(DG_CONTROL, DAT_ENTRYPOINT, MSG_SET, ref ep, false);
+                Log("DAT_ENTRYPOINT MSG_SET rc=" + rce2);
 
                 // 把 app 身份结构的内存打出来，确认真的按 pack(2) 写进去了（偏移：44/46/48 是协议号，50 是 SupportedGroups，122 是 ProductName）
                 Log("appPtr 内存：Id=" + Marshal.ReadInt32(appPtr, 0) +

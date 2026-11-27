@@ -34,6 +34,15 @@ tools\twain-probe\TwainProbe.exe --all   <输出目录>
    所以改成 TWAIN 直连时，`SetCap/SetCapArray/SetCapFix32` 那套拼 XML 的代码可以原样复用。
 3. 本机 TWAIN DSM 是 **1.7.1.3**（不是 2.x），`DAT_ENTRYPOINT` 用不上。
 
+## 已排除的可能（2026-11-27 14:40 更新）
+
+- 结构体对齐：按 `twain.h` 的 `#pragma pack(2)`，`TW_IDENTITY`=156 字节，内存实测 `Id=0 / Proto=2.4 / Groups=0x3 / ProductName@122` 全部正确。
+- 调用约定：stdcall 与 cdecl 行为一致。
+- 协议版本：1.0 与 2.4 都失败（1.7 DSM 上 1.0 直接崩，2.5 DSM 上 2.4 返回 rc=1 后崩）。
+- `DAT_ENTRYPOINT/MSG_SET`：已按 2.x 规范填好 `Size=28 + DSMEntry + 四个内存回调`，仍 rc=1。
+- 其它厂商数据源干扰：临时把 `twain_32\rowe`、`Uniscan FM1000` 改名排除后重试，**结果完全相同**（已恢复原名）。
+- DSM 版本：`C:\Windows\twain_32.dll`=1.7.1.3、`TWAINDSM.dll`=2.5.1.0，两者都失败。
+
 ## 下一步要查的（按可能性排序）
 
 1. **1.7 DSM 的 OPENDSM 崩溃点**：大概率是本机这份 `twain_32.dll`（1.7.1.3，可能是某个扫描仪驱动带的旧版）
