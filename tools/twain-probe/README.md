@@ -1,3 +1,7 @@
+> **结论（2026-11-27 14:49）**：TWAIN 直连可行 —— 用 NTwain 3.1.0 实测能打开 PaperStream IP fi-7460、
+> 读到 273 项能力、并且支持 CAP_CUSTOMDSDATA。手搓 interop 的那版（TwainProbe.cs）在 OPENDSM 崩，已被 NTwain 版取代。
+> 真扫一页（NtProbe.exe --scan <目录>）需要纸道里有纸。
+
 # twain-probe — 不装 ScandAll PRO 的可行性探针（P1）
 
 目标：证明「机器上只装 PaperStream IP (TWAIN) 驱动、不装 ScandAll PRO」时，ScandTool 能不能照常扫描。
