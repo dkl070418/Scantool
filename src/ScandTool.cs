@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.0";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.2";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         static string ResolveBase()
         {
@@ -67,6 +67,70 @@ namespace ScandTool
         static extern bool SetDllDirectory(string lpPathName);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool SetCurrentDirectory(string lpPathName);
+
+        // ---- 进程完整性级别 ----
+        // 以「受限（低完整性）」身份启动时（例如被某个沙箱/受限宿主拉起），
+        // 写 C:\ProgramData\ScandAllPRO\public_profiles 会被拒绝、扫描仪也可能枚举不到，
+        // 报错却是"访问被拒绝"，很难看出原因。启动时把级别打进日志。
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr tok, int cls, IntPtr buf, int len, out int ret);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int idx);
+        [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+        // 返回 0x1000=低 0x2000=中 0x3000=高 0x4000=系统；-1 = 读不到
+        public static int IntegrityRid()
+        {
+            IntPtr tok = IntPtr.Zero, buf = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out tok)) return -1;
+                buf = Marshal.AllocHGlobal(256);
+                int need;
+                if (!GetTokenInformation(tok, 25, buf, 256, out need)) return -1;   // 25 = TokenIntegrityLevel
+                IntPtr sid = Marshal.ReadIntPtr(buf);
+                int n = Marshal.ReadByte(GetSidSubAuthorityCount(sid), 0) - 1;
+                return Marshal.ReadInt32(GetSidSubAuthority(sid, n), 0);
+            }
+            catch { return -1; }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (tok != IntPtr.Zero) CloseHandle(tok);
+            }
+        }
+
+        public static string IntegrityName(int rid)
+        {
+            if (rid < 0) return "未知";
+            if (rid < 0x2000) return "低（受限）";
+            if (rid < 0x3000) return "中";
+            if (rid < 0x4000) return "高";
+            return "系统";
+        }
+
+        // 往 ScandAll 配置目录写 .ini/.dsi。权限或占用问题在这里换成能看懂的说法，
+        // 否则界面只显示一句"对路径…的访问被拒绝"，看不出是身份受限还是被 ScandAll 占着。
+        public static void WriteProfile(string name, string text, Encoding enc)
+        {
+            string path = Path.Combine(ProfileDir, name);
+            try { File.WriteAllText(path, text, enc); }
+            catch (UnauthorizedAccessException ex)
+            {
+                int rid = IntegrityRid();
+                string why = rid >= 0 && rid < 0x2000
+                    ? "本程序以受限（低完整性）身份运行，不能写这个目录"
+                    : "当前账户没有这个目录的写权限（或被安全软件挡住）";
+                throw new Exception("写配置文件被拒绝：" + path + "　→ " + why +
+                                    "。从资源管理器正常启动 ScandTool 再试。（原始错误：" + ex.Message + "）");
+            }
+            catch (IOException ex)
+            {
+                throw new Exception("配置文件被占用或写入失败：" + path +
+                                    "。先关掉 ScandAll PRO（或点「清理 ScandAll 进程」）再试。（原始错误：" + ex.Message + "）");
+            }
+        }
 
         // ---- 把驱动设置窗口钉到固定位置/尺寸 ----
         // 自动化点击是按 UIA 坐标算的，窗口一移动/缩放就会点到窗口外（曾点到任务栏）。
@@ -312,11 +376,11 @@ namespace ScandTool
                 string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
                 dsi = Regex.Replace(dsi, @"(<name>437[67]</name><containerType>\d+</containerType><valueType>\d+</valueType><whole>)\d+(</whole>)",
                                     m => m.Groups[1].Value + "200" + m.Groups[2].Value);
-                File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".dsi"), dsi, new UTF8Encoding(false));
+                Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
                 string ini = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.ini"), Encoding.GetEncoding(936));
                 ini = Regex.Replace(ini, @"(?m)^PROFILENAME=.*$", "PROFILENAME=" + Program.ProfileName);
                 ini = Regex.Replace(ini, @"(?m)^SCANCONTINUE=.*$", "SCANCONTINUE=0");
-                File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".ini"), ini, Encoding.GetEncoding(936));
+                Program.WriteProfile(Program.ProfileName + ".ini", ini, Encoding.GetEncoding(936));
                 w("profile materialized (200dpi)");
 
                 // 2. API
@@ -614,6 +678,135 @@ namespace ScandTool
         }
     }
 
+    // ---------------- 热键录入框：按下组合键即填入 ----------------
+    // 点进输入框 → 按下想用的组合键（如 Ctrl+F1）→ 框里直接显示 "Ctrl+F1"，不用再手打键名。
+    //   Esc        恢复进框前的值
+    //   裸 Tab/回车 照常离开输入框（带修饰键的组合照常录入）
+    // 想手打键名时用右键菜单切到「手动输入」。
+    class HotkeyBox : TextBox
+    {
+        public string Saved = "";
+        public Func<string> Revert;                        // 取回该框"已生效"的键位（Esc 用，按 config 里的值）
+        public event EventHandler CaptureStarted;          // 开始录入（MainForm 借此临时释放全局热键）
+        public event EventHandler CaptureEnded;
+        bool typingMode;                                   // true = 普通输入框，手打键名
+        const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104;
+
+        public HotkeyBox()
+        {
+            ShortcutsEnabled = false;                       // 关掉 Ctrl+V 之类，免得和录入打架
+            try { ImeMode = ImeMode.Disable; } catch { }
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("按键录入（点这里，然后按下组合键）", null, (s, e) => SetTyping(false));
+            menu.Items.Add("手动输入（键盘敲键名，如 Ctrl+F1）", null, (s, e) => SetTyping(true));
+            ContextMenuStrip = menu;
+        }
+
+        void SetTyping(bool on)
+        {
+            typingMode = on;
+            BackColor = on ? Color.FromArgb(255, 255, 224) : Color.White;
+            if (on) Log.W("[hotkey] 录入框切到手动输入");
+            if (Focused) SelectAll(); else Focus();
+        }
+
+        protected override void OnEnter(EventArgs e)
+        {
+            Saved = Text;
+            base.OnEnter(e);
+            SelectAll();
+            if (CaptureStarted != null) CaptureStarted(this, EventArgs.Empty);
+        }
+
+        protected override void OnLeave(EventArgs e)
+        {
+            base.OnLeave(e);
+            if (CaptureEnded != null) CaptureEnded(this, EventArgs.Empty);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // 修饰键的"抬起"吃掉：否则松开 Alt 会让窗口进入菜单激活状态，后续按键录不进来
+            if (!typingMode && (m.Msg == 0x0101 || m.Msg == 0x0105))       // WM_KEYUP / WM_SYSKEYUP
+            {
+                Keys up = (Keys)(int)m.WParam.ToInt64();
+                if (OnlyModifiers(up)) return;
+            }
+            // WM_SYSCHAR 也要吃掉：TranslateMessage 会单独生成它，窗体拿它去跑助记符
+            if (!typingMode && m.Msg == 0x0106) return;
+            base.WndProc(ref m);
+        }
+
+        // 录键放在 ProcessCmdKey 里做：WinForms 的助记符（Alt+M、Alt+P 这些）
+        // 是在消息派发前的预处理阶段处理的，等消息到 WndProc 时焦点已经被抢走了。
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (!typingMode && (msg.Msg == WM_KEYDOWN || msg.Msg == WM_SYSKEYDOWN))
+            {
+                Keys key = keyData & Keys.KeyCode;
+                bool ctrl = (keyData & Keys.Control) == Keys.Control;
+                bool alt = (keyData & Keys.Alt) == Keys.Alt;
+                bool shift = (keyData & Keys.Shift) == Keys.Shift;
+
+                if (OnlyModifiers(key)) return true;                     // 单按修饰键：吞掉，不触发助记符
+                if (key == Keys.Escape)
+                {
+                    // Esc = 丢掉还没应用的改动，回到配置里的键位
+                    Text = Revert != null ? Revert() : Saved;
+                    SelectAll();
+                    return true;
+                }
+                // 裸 Tab / 回车 交回系统做焦点切换，否则这个框就出不去了
+                if (!ctrl && !alt && !shift && (key == Keys.Tab || key == Keys.Enter)) return base.ProcessCmdKey(ref msg, keyData);
+
+                Text = ComboText(ctrl, alt, shift, key);
+                SelectAll();
+                Log.W("[hotkey] 录入键位 → " + Text);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        static bool OnlyModifiers(Keys k)
+        {
+            return k == Keys.ShiftKey || k == Keys.LShiftKey || k == Keys.RShiftKey
+                || k == Keys.ControlKey || k == Keys.LControlKey || k == Keys.RControlKey
+                || k == Keys.Menu || k == Keys.LMenu || k == Keys.RMenu
+                || k == Keys.LWin || k == Keys.RWin;
+        }
+
+        // 组合键写成 HotkeyApi.TryParse 认的格式（Ctrl/Alt/Shift + 键名）
+        static string ComboText(bool ctrl, bool alt, bool shift, Keys key)
+        {
+            var sb = new StringBuilder();
+            if (ctrl) sb.Append("Ctrl+");
+            if (alt) sb.Append("Alt+");
+            if (shift) sb.Append("Shift+");
+            sb.Append(KeyName(key));
+            return sb.ToString();
+        }
+
+        // 键名用 TryParse 认的写法（PgUp/PgDn/Ins/Del/Esc/Space/Enter/ScreenLock/数字/字母/F1…）
+        static string KeyName(Keys key)
+        {
+            switch (key)
+            {
+                case Keys.PageUp: return "PgUp";
+                case Keys.PageDown: return "PgDn";
+                case Keys.Insert: return "Ins";
+                case Keys.Delete: return "Del";
+                case Keys.Escape: return "Esc";
+                case Keys.Space: return "Space";
+                case Keys.Enter: return "Enter";
+                case Keys.Sleep: return "ScreenLock";       // 老板键：VK_SLEEP = 0x5F
+                case Keys.Pause: return "Pause";
+            }
+            if (key >= Keys.D0 && key <= Keys.D9) return ((char)('0' + (key - Keys.D0))).ToString();
+            if (key >= Keys.NumPad0 && key <= Keys.NumPad9) return "NumPad" + (key - Keys.NumPad0);
+            return key.ToString();
+        }
+    }
+
     class MainForm : Form
     {
         Cfg cfg = new Cfg();
@@ -649,7 +842,7 @@ namespace ScandTool
         string capProbeSource = "";
         readonly List<string> capGated = new List<string>();
         ToolTip tipHint = new ToolTip();
-        TextBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide;
+        HotkeyBox txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide;
         Button btnHkApply;
         bool hkArmed;
         const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005, HK_HIDE = 0x9006;
@@ -790,10 +983,10 @@ namespace ScandTool
             btnOpen = new Button { Text = "打开输出目录", Left = 208, Top = 348, Width = 100, Height = 46 };
             btnOpen.Click += (s, e) => OpenFolder();
             Controls.Add(btnOpen);
-            btnScanner = new Button { Text = "扫描仪…", Left = 314, Top = 348, Width = 96, Height = 46 };
+            btnScanner = new Button { Text = "选择扫描仪", Left = 314, Top = 348, Width = 110, Height = 46 };
             btnScanner.Click += (s, e) => ChooseScanner();
             Controls.Add(btnScanner);
-            btnDriver = new Button { Text = "PaperStream…", Left = 416, Top = 348, Width = 192, Height = 46 };
+            btnDriver = new Button { Text = "PaperStreamIP", Left = 430, Top = 348, Width = 178, Height = 46 };
             btnDriver.Click += BtnDriver_Click;
             Controls.Add(btnDriver);
 
@@ -926,30 +1119,42 @@ namespace ScandTool
             p6.Controls.Add(chkHkArm);
 
             p6.Controls.Add(new Label { Text = "扫描", Left = 14, Top = 54, AutoSize = true });
-            txtHkScan = new TextBox { Left = 52, Top = 50, Width = 96 };
+            txtHkScan = new HotkeyBox { Left = 52, Top = 50, Width = 96 };
             p6.Controls.Add(txtHkScan);
             p6.Controls.Add(new Label { Text = "卷号", Left = 162, Top = 54, AutoSize = true });
-            txtHkVolume = new TextBox { Left = 200, Top = 50, Width = 96 };
+            txtHkVolume = new HotkeyBox { Left = 200, Top = 50, Width = 96 };
             p6.Controls.Add(txtHkVolume);
 
             p6.Controls.Add(new Label { Text = "置顶", Left = 14, Top = 80, AutoSize = true });
-            txtHkFront = new TextBox { Left = 52, Top = 76, Width = 96 };
+            txtHkFront = new HotkeyBox { Left = 52, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkFront);
             p6.Controls.Add(new Label { Text = "启用", Left = 162, Top = 80, AutoSize = true });
-            txtHkEnable = new TextBox { Left = 200, Top = 76, Width = 96 };
+            txtHkEnable = new HotkeyBox { Left = 200, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkEnable);
 
             p6.Controls.Add(new Label { Text = "禁用", Left = 14, Top = 106, AutoSize = true });
-            txtHkDisable = new TextBox { Left = 52, Top = 102, Width = 96 };
+            txtHkDisable = new HotkeyBox { Left = 52, Top = 102, Width = 96 };
             p6.Controls.Add(txtHkDisable);
             p6.Controls.Add(new Label { Text = "隐藏", Left = 162, Top = 106, AutoSize = true });
-            txtHkHide = new TextBox { Left = 200, Top = 102, Width = 96 };
+            txtHkHide = new HotkeyBox { Left = 200, Top = 102, Width = 96 };
             p6.Controls.Add(txtHkHide);
 
             btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 336, Height = 30 };
             btnHkApply.Click += (s, e) => ApplyHotkeySettings();
+            foreach (var hb in new[] { txtHkScan, txtHkVolume, txtHkFront, txtHkEnable, txtHkDisable, txtHkHide })
+            {
+                hb.CaptureStarted += (s, e) => HotkeyCaptureBegin();
+                hb.CaptureEnded += (s, e) => HotkeyCaptureEnd();
+                tipHint.SetToolTip(hb, "点进来后直接按下要用的组合键（Ctrl+F1 / PgDn / ScreenLock …）\r\n录入期间全局热键会临时释放，离开输入框自动恢复\r\nEsc 恢复原值；右键可切「手动输入」");
+            }
+            txtHkScan.Revert = () => Hk("HK_Scan", "PgDn");
+            txtHkVolume.Revert = () => Hk("HK_Volume", "PgUp");
+            txtHkFront.Revert = () => Hk("HK_Front", "Pause");
+            txtHkEnable.Revert = () => Hk("HK_Enable", "Ctrl+F1");
+            txtHkDisable.Revert = () => Hk("HK_Disable", "Alt+F1");
+            txtHkHide.Revert = () => Hk("HK_Hide", "ScreenLock");
             p6.Controls.Add(btnHkApply);
-            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n隐藏=取消置顶并最小化（老板键），再按一次恢复\r\n键位写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
+            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n隐藏=取消置顶并最小化（老板键），再按一次恢复\r\n\r\n改键位：点进输入框，直接按下要用的组合键（如 Ctrl+F1）即自动填入；\r\nEsc 恢复原值；右键可切「手动输入」自己敲键名。\r\n写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
             pnlAdv.Controls.Add(p6);
             Controls.Add(pnlAdv);
 
@@ -1194,6 +1399,11 @@ namespace ScandTool
         void MainForm_Shown(object sender, EventArgs e)
         {
             AddLog("工具目录：" + Program.Base + "　版本 " + Program.ToolVersion);
+            int ilRid = Program.IntegrityRid();
+            AddLog("[env] 进程完整性级别：" + Program.IntegrityName(ilRid) + (ilRid < 0 ? "" : "（0x" + ilRid.ToString("X4") + "）"));
+            if (ilRid >= 0 && ilRid < 0x2000)
+                AddLog("⚠ 本程序以受限（低完整性）身份运行：写 " + Program.ProfileDir +
+                       " 会被拒绝、扫描仪也可能枚举不到。请从资源管理器正常启动 ScandTool。");
             LoadCapProbe();
             ApplyCapabilityGating();
             try
@@ -1272,7 +1482,7 @@ namespace ScandTool
                 string saved = cfg.Get("Scanner", "");
                 if (log) AddLog("可用扫描仪（" + list.Length + "）：" + string.Join(" | ", list));
                 if (!string.IsNullOrEmpty(saved) && !list.Contains(saved) && log)
-                    AddLog("  注意：配置里的「" + saved + "」不在列表里，扫描时会自动改用列表第一台（可点「扫描仪…」重选）。");
+                    AddLog("  注意：配置里的「" + saved + "」不在列表里，扫描时会自动改用列表第一台（可点「选择扫描仪」重选）。");
                 UpdateInfo();
             }
             catch (Exception ex) { if (log) AddLog("枚举扫描仪失败：" + Scanner.Describe(ex)); }
@@ -1595,7 +1805,7 @@ namespace ScandTool
             ini = Regex.Replace(ini, @"(?m)^DRIVERDOUBLEFEED=.*$",
                   "DRIVERDOUBLEFEED=" + (multifeed ? cfg.Get("MF_On", "2") : cfg.Get("MF_Off", "0")));
             ini = Regex.Replace(ini, @"(?m)^JPEGQUALITY=.*$", "JPEGQUALITY=" + jpegQuality);
-            File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".ini"), ini, Encoding.GetEncoding(936));
+            Program.WriteProfile(Program.ProfileName + ".ini", ini, Encoding.GetEncoding(936));
 
             string dsi = File.ReadAllText(Path.Combine(Program.TemplateDir, "base.dsi"), Encoding.UTF8);
             // 配置头跟随已装驱动（版本/设备名），驱动升级后无需手改模板
@@ -1696,7 +1906,7 @@ namespace ScandTool
             dsi = SetCap(dsi, 4404, blank ? "-1" : "-2");
             dsi = SetCap(dsi, 41085, blankMm.ToString());
 
-            File.WriteAllText(Path.Combine(Program.ProfileDir, Program.ProfileName + ".dsi"), dsi, new UTF8Encoding(false));
+            Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
 
             // 把实际写入的关键参数记到日志，便于核对
             string[] ids = { "4352", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
@@ -2213,6 +2423,36 @@ namespace ScandTool
         }
 
         void UnregHot(int id) { try { HotkeyApi.UnregisterHotKey(Handle, id); } catch { } }
+
+        // ---- 录入键位期间临时释放全局热键 ----
+        // 不释放的话，已经在用的键（PgDn / PgUp / Pause / Ctrl+F1 …）按下时会被系统直接送给本窗口处理，
+        // 既录不进输入框，还会顺手触发一次扫描/隐藏窗口。
+        int hkEditCount;
+
+        void HotkeyCaptureBegin()
+        {
+            hkEditCount++;
+            if (hkEditCount != 1) return;
+            UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_HIDE);
+            UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT);
+            Log.W("[hotkey] 正在录入键位：全局热键已临时释放");
+        }
+
+        void HotkeyCaptureEnd()
+        {
+            if (hkEditCount > 0) hkEditCount--;
+            if (hkEditCount > 0) return;
+            RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"), true);
+            RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"), true);
+            RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"), true);
+            if (hkArmed)
+            {
+                RegHot(HK_SCAN, Hk("HK_Scan", "PgDn"), true);
+                RegHot(HK_VOLUME, Hk("HK_Volume", "PgUp"), true);
+                RegHot(HK_FRONT, Hk("HK_Front", "Pause"), true);
+            }
+            Log.W("[hotkey] 键位录入结束：全局热键已恢复（启用=" + (hkArmed ? "是" : "否") + "）");
+        }
 
         void HotkeyInit()
         {
