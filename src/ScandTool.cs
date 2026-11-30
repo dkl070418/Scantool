@@ -1987,6 +1987,7 @@ namespace ScandTool
         NumericUpDown numArchiveEvery;    // 边扫边归档：每 N 页写一次卷目录（1=每页都归档）
         Label lblArchiveEvery, lblArchiveEveryHint;
         Label lblQueueCap; ComboBox cboQueueCap;   // 后处理队列上限（只数"还没处理"的页）
+        CheckBox chkPostMem; ComboBox cboMemMB;    // 内存缓冲开关 + 上限（MB）
 
         // ---- 图像后处理（1.1）----
         CheckBox chkPostEnable;
@@ -2185,28 +2186,34 @@ namespace ScandTool
 
             // ---------- 图像后处理（1.1）----------
             // 位置：四个操作按钮上方。日志框相应下移并压缩 92px。
-            var gPost = new GroupBox { Text = "图像后处理　·　扫完一页就送出去处理（失败不影响扫描）", Left = 12, Top = 348, Width = 596, Height = 92 };
+            var gPost = new GroupBox { Text = "图像后处理", Left = 12, Top = 348, Width = 596, Height = 92 };
             chkPostEnable = new CheckBox { Text = "启用", Left = 14, Top = 24, AutoSize = true };
             chkPostEnable.CheckedChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
             gPost.Controls.Add(chkPostEnable);
 
-            lblPostKind = new Label { Text = "方式", Left = 76, Top = 26, AutoSize = true };
-            gPost.Controls.Add(lblPostKind);
-            cboPostKind = new ComboBox { Left = 112, Top = 22, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboPostKind = new ComboBox { Left = 72, Top = 22, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
             cboPostKind.Items.AddRange(new object[] { "HTTP 服务", "本地脚本" });
             cboPostKind.SelectedIndexChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
             gPost.Controls.Add(cboPostKind);
 
-            chkPostLossless = new CheckBox { Text = "无损中间件", Left = 216, Top = 24, AutoSize = true };
+            chkPostLossless = new CheckBox { Text = "无损中间件", Left = 176, Top = 24, AutoSize = true };
             chkPostLossless.CheckedChanged += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(chkPostLossless);
 
-            lblQueueCap = new Label { Text = "队列", Left = 318, Top = 26, AutoSize = true };
+            lblQueueCap = new Label { Text = "队列", Left = 268, Top = 26, AutoSize = true };
             gPost.Controls.Add(lblQueueCap);
-            cboQueueCap = new ComboBox { Left = 352, Top = 22, Width = 64, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboQueueCap = new ComboBox { Left = 302, Top = 22, Width = 56, DropDownStyle = ComboBoxStyle.DropDownList };
             cboQueueCap.Items.AddRange(new object[] { "50", "100", "200" });
             cboQueueCap.SelectedIndexChanged += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(cboQueueCap);
+
+            chkPostMem = new CheckBox { Text = "内存缓冲", Left = 370, Top = 24, AutoSize = true };
+            chkPostMem.CheckedChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
+            gPost.Controls.Add(chkPostMem);
+            cboMemMB = new ComboBox { Left = 452, Top = 22, Width = 86, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboMemMB.Items.AddRange(new object[] { "128 MB", "256 MB", "512 MB", "1024 MB" });
+            cboMemMB.SelectedIndexChanged += (s, e) => { if (!loading) SaveCfg(); };
+            gPost.Controls.Add(cboMemMB);
 
             lblPostTarget = new Label { Text = "地址", Left = 14, Top = 60, AutoSize = true };
             gPost.Controls.Add(lblPostTarget);
@@ -2432,6 +2439,7 @@ namespace ScandTool
             chkPostEnable.Name = "chkPostEnable"; cboPostKind.Name = "cboPostKind";
             chkPostLossless.Name = "chkPostLossless";
             lblQueueCap.Name = "lblQueueCap"; cboQueueCap.Name = "cboQueueCap";
+            chkPostMem.Name = "chkPostMem"; cboMemMB.Name = "cboMemMB";
             txtPostUrl.Name = "txtPostUrl"; txtPostScript.Name = "txtPostScript";
             btnPostTest.Name = "btnPostTest"; btnPostBrowse.Name = "btnPostBrowse";
             numPostTimeout.Name = "numPostTimeout";
@@ -2459,6 +2467,11 @@ namespace ScandTool
             {
                 int qcap = cfg.GetInt("PostQueueMax", 50);
                 cboQueueCap.SelectedIndex = qcap <= 50 ? 0 : (qcap <= 100 ? 1 : 2);
+            }
+            chkPostMem.Checked = cfg.Get("PostMemBuffer", "0") == "1";
+            {
+                int mb = cfg.GetInt("PostMemMaxMB", 256);
+                cboMemMB.SelectedIndex = mb <= 128 ? 0 : (mb <= 256 ? 1 : (mb <= 512 ? 2 : 3));
             }
             cboPostKind.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("PostKind", 0)));
             txtPostUrl.Text = cfg.Get("PostUrl", "http://192.168.1.202:18080/v1/deskew");
@@ -2747,6 +2760,8 @@ namespace ScandTool
             cfg.Set("PostEnable", chkPostEnable.Checked ? "1" : "0");
             cfg.Set("PostLossless", chkPostLossless.Checked ? "1" : "0");
             cfg.Set("PostQueueMax", (cboQueueCap.SelectedItem == null ? "50" : cboQueueCap.SelectedItem.ToString()));
+            cfg.Set("PostMemBuffer", chkPostMem.Checked ? "1" : "0");
+            cfg.Set("PostMemMaxMB", MemMbFromUi().ToString());
             cfg.Set("PostKind", Math.Max(0, cboPostKind.SelectedIndex).ToString());
             cfg.Set("PostUrl", txtPostUrl.Text.Trim());
             cfg.Set("PostScript", txtPostScript.Text.Trim());
@@ -3189,7 +3204,7 @@ namespace ScandTool
 
             // 内存模式（config.ini: PostMemBuffer=1）：TIFF 不进暂存区，直接以字节入队；
             // 超过 PostQueueMax 页 / PostMemMaxMB 字节就溢出到暂存区排队，等前面的处理完再继续。
-            postMemMode = lossless && cfg.GetInt("PostMemBuffer", 0) == 1;
+            postMemMode = lossless && chkPostMem.Checked;
             try
             {
                 if (scanner != null)
@@ -3198,7 +3213,7 @@ namespace ScandTool
                     if (postMemMode)
                     {
                         postMemMaxPages = Math.Max(1, cfg.GetInt("PostQueueMax", 50));
-                        postMemMaxBytes = Math.Max(64, cfg.GetInt("PostMemMaxMB", 256)) * 1024L * 1024;
+                        postMemMaxBytes = Math.Max(64, MemMbFromUi()) * 1024L * 1024;
                         postMemPages = 0; postMemBytes = 0; postSpilled = 0;
                         scanner.PageInMemory = (bytes, pageDpi) =>
                         {
@@ -4483,6 +4498,17 @@ namespace ScandTool
         string PostTarget { get { return PostIsHttp ? (txtPostUrl == null ? "" : txtPostUrl.Text.Trim())
                                                    : (txtPostScript == null ? "" : txtPostScript.Text.Trim()); } }
         int PostTimeoutMs { get { return Math.Max(5, (int)(numPostTimeout == null ? 60M : numPostTimeout.Value)) * 1000; } }
+        int MemMbFromUi()
+        {
+            if (cboMemMB == null || cboMemMB.SelectedIndex < 0) return 256;
+            switch (cboMemMB.SelectedIndex)
+            {
+                case 0: return 128;
+                case 2: return 512;
+                case 3: return 1024;
+                default: return 256;
+            }
+        }
 
         void UpdatePostUi()
         {
@@ -4499,6 +4525,12 @@ namespace ScandTool
             if (chkPostLossless != null) { chkPostLossless.Enabled = on; chkPostLossless.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText; }
             if (cboQueueCap != null) cboQueueCap.Enabled = on;
             if (lblQueueCap != null) lblQueueCap.Enabled = on;
+            if (chkPostMem != null)
+            {
+                chkPostMem.Enabled = on;
+                chkPostMem.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText;
+                if (cboMemMB != null) cboMemMB.Enabled = on && chkPostMem.Checked;
+            }
             if (chkPostEnable != null)
                 chkPostEnable.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText;
         }
