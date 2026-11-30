@@ -26,8 +26,7 @@ ScandTool 每归档一页就把 JPEG 发过来，这边纠偏（可选 jpegli �
   jpegli（JPEGLI=1）    ：magick 纠偏 → PPM 管道 → cjpegli -q 92 --chroma_subsampling 444
                           （像素走管道，不落中间文件）
 
-【DPI 问题怎么解决的】
-  cjpegli 不写 JFIF density，ImageMagick 又会写成 DPCM（读出来 198.12 dpi）。
+【DPI 问题怎么解决的】  cjpegli 不写 JFIF density，ImageMagick 又会写成 DPCM（读出来 198.12 dpi）。
   服务统一这么做：先从原图读 DPI（JFIF APP0 / EXIF / PNG pHYs），编码完**自己把 JFIF APP0 的
   unit/X/Y 改回整数值**；所以两条路的输出都是干净的 200×200 / 300×300 dpi。
   实测：源 200dpi → 输出 200dpi；源 300dpi → 输出 300dpi（Pillow 与 jpegli-show-dpi 双重核对）。
@@ -49,6 +48,14 @@ ScandTool 每归档一页就把 JPEG 发过来，这边纠偏（可选 jpegli �
 
   补充：jpegli 默认 progressive（-p 2）。若某个老看图/老系统对渐进式不友好，
         在 settings.conf 里把 JPEGLI_PROGRESSIVE 改成 0（基线式），体积会略大一点。
+
+【无损中间件（ScandTool 里那个勾选）】
+  开启后 ScandTool 不再先压 JPEG，而是把 TIFF（无损、LZW）发过来，这边一次编成 jpegli JPEG 回传，
+  这样最终图只压一代、全程 4:4:4。服务端为此支持：
+    · 输入可以是 JPEG / PNG / TIFF（按文件头识别，不看扩展名）
+    · 查询参数 dpi=200     —— 显式指定输出 DPI（TIFF 里读不到时靠它）
+    · 查询参数 always=1    —— 强制编码，不许回 skip:straight（无损模式必须拿到一张 JPEG）
+  实测：TIFF 输入 501 ms/页（JPEG 输入 390 ms，多出来的是 TIFF 解码）。
 
 【常见问题】
   - 端口被占：菜单里先 2 停止，再 1 启动。

@@ -377,7 +377,7 @@ def magick_ppm_stdout(src, bg):
     cmd = [CFG["MAGICK"], src, "-background", bg, "-gravity", "center"]
     if cfg_bool("DESKEW"):
         cmd += ["-deskew", CFG["DESKEW_THRESHOLD"]]
-    cmd += ["ppm:-"]
+    cmd += ["-depth", "8", "ppm:-"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -439,25 +439,26 @@ def encode_with_magick(src, dst, dpi):
     return ms, "magick-q%s" % CFG["JPEG_QUALITY"]
 
 
-def process(raw):
+def process(raw, dpi_override=None, always=False):
     t_all = time.time()
     res = {"ok": True, "in_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()[:16],
            "ops": [], "image_b64": None}
     size = jpeg_size(raw)
     if size:
         res["w"], res["h"] = size
-    dpi = read_dpi(raw)
+    dpi = tuple(dpi_override) if dpi_override else read_dpi(raw)
     res["dpi"] = [int(dpi[0]), int(dpi[1])]
 
-    fd, src = tempfile.mkstemp(suffix=".jpg", prefix="scand-post-in-")
+    fd, src = tempfile.mkstemp(suffix=(".tif" if raw[:4] in (b"II*\x00", b"MM\x00*") else ".jpg"),
+                               prefix="scand-post-in-")
     fd2, dst = tempfile.mkstemp(suffix=".jpg", prefix="scand-post-out-")
     os.close(fd2)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
 
-        # 1) 判要不要动
-        if cfg_bool("DESKEW"):
+        # 1) 判要不要动（always=1 时强制编码：无损中间件模式下必须拿回一张 JPEG）
+        if cfg_bool("DESKEW") and not always:
             kind, _bg = page_kind(src)
             if kind == "photo":
                 res["ops"] = ["skip:photo"]
@@ -596,9 +597,27 @@ class Handler(BaseHTTPRequestHandler):
         if not raw:
             self._json(400, {"ok": False, "error": "空请求体"})
             return
-        if jpeg_size(raw) is None and raw[:4] != b"\x89PNG":
-            self._json(400, {"ok": False, "error": "不是可识别的 JPEG/PNG"})
+        is_tiff = raw[:4] in (b"II*\x00", b"MM\x00*")
+        if jpeg_size(raw) is None and raw[:4] != b"\x89PNG" and not is_tiff:
+            self._json(400, {"ok": False, "error": "不是可识别的 JPEG/PNG/TIFF"})
             return
+
+        # 查询串：vol / page / dpi / always（无损中间件模式下用）
+        q = {}
+        try:
+            from urllib.parse import urlparse, parse_qs
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        except Exception:
+            pass
+        dpi_override = None
+        try:
+            if q.get("dpi"):
+                d = int(q["dpi"])
+                if d > 0:
+                    dpi_override = (d, d)
+        except Exception:
+            dpi_override = None
+        always = str(q.get("always", "0")) in ("1", "true", "yes")
 
         with LOCK:
             INFLIGHT += 1
@@ -611,7 +630,7 @@ class Handler(BaseHTTPRequestHandler):
                         f.write(raw)
                 except Exception:
                     pass
-            res, _ = process(raw)
+            res, _ = process(raw, dpi_override, always)
             res["total_ms"] = int((time.time() - t0) * 1000)
             self._json(200 if res.get("ok") else 500, res)
         except Exception:

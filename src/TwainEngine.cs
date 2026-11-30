@@ -39,6 +39,7 @@ namespace ScandTool
         int jpegQuality = 7;          // 1..7，跟界面上「JPG 画质」一致
         string profileXml;            // 待下发的 .dsi 内容（MaterializeProfile 给的）
         public Action<string> PageSaved { get; set; }   // 每页写完后的回调（边扫边归档用）
+        public bool LosslessStaging { get; set; }        // true：暂存区存 TIFF（无损中间件），交给后处理一次编码
 
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr h);
@@ -265,7 +266,9 @@ namespace ScandTool
             int seq = 0;
             try
             {
-                foreach (var f in Directory.GetFiles(tmpFolder, "*.jpg"))
+                foreach (var f in Directory.GetFiles(tmpFolder).Where(x =>
+                         x.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                         x.EndsWith(".tif", StringComparison.OrdinalIgnoreCase)))
                 {
                     int n;
                     if (int.TryParse(Path.GetFileNameWithoutExtension(f), out n) && n > seq) seq = n;
@@ -289,7 +292,7 @@ namespace ScandTool
                     try
                     {
                         seq++;
-                        string path = Path.Combine(tmpFolder, seq.ToString("0000") + ".jpg");
+                        string path = Path.Combine(tmpFolder, seq.ToString("0000") + (LosslessStaging ? ".tif" : ".jpg"));
                         SaveDib(e.NativeData, path);
                         Log.W("[twain] 收到第 " + seq + " 页 → " + Path.GetFileName(path));
                         // 通知上层：这一页已经完整落盘，可以归档了（边扫边归档）。
@@ -384,18 +387,31 @@ namespace ScandTool
             }
         }
 
-        // ---------------- 取图：DIB → JPEG ----------------
+        // ---------------- 取图：DIB → JPEG（或无损 TIFF） ----------------
         void SaveDib(IntPtr dib, string path)
         {
             if (dib == IntPtr.Zero) { Log.W("[twain] 收到的图像数据为空"); return; }
-            int q = 40 + (jpegQuality - 1) * 9;               // 1..7 → 40..94
             using (var bmp = DibToBitmap(dib))
             {
-                var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-                using (var ep = new EncoderParameters(1))
+                if (LosslessStaging)
                 {
-                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
-                    bmp.Save(path, codec, ep);
+                    // 无损中间件：存 TIFF（LZW 压缩），交给后处理服务一次性编码成 JPEG。
+                    // 这样最终那张 JPEG 只压一代（GDI+ 出 JPEG 会先抽成 4:2:0，服务端再 444 也补不回来）。
+                    var tif = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Tiff.Guid);
+                    using (var ep = new EncoderParameters(1))
+                    {
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression,
+                                                           (long)EncoderValue.CompressionLZW);
+                        bmp.Save(path, tif, ep);
+                    }
+                    return;
+                }
+                int q = 40 + (jpegQuality - 1) * 9;               // 1..7 → 40..94
+                var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+                using (var ep2 = new EncoderParameters(1))
+                {
+                    ep2.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                    bmp.Save(path, codec, ep2);
                 }
             }
         }
