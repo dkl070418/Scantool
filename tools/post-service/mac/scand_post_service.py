@@ -53,6 +53,7 @@ DEFAULTS = {
     "BIND": "0.0.0.0",
     "DESKEW": "1",              # 1=纠偏 0=只编码（不转）
     "DESKEW_THRESHOLD": "40%",  # 与 mac.py 一致
+    "DESKEW_ENGINE": "auto",    # auto=有 magick 就用 magick；pillow=纯 Pillow（老机器上更快）
     "MAGICK": "/opt/homebrew/bin/magick",
     "JPEGLI": "1",              # 1=用 jpegli 编码 0=ImageMagick
     "JPEGLI_QUALITY": "92",
@@ -334,6 +335,50 @@ def quick_angle(path):
         return None
 
 
+def estimate_angle(path, lo=3.0, coarse=0.5, fine=0.1):
+    """估倾斜角（返回 (角度, 是否本来就直)）：缩到 700px → 二值化 →
+    在一组角度上旋转并比较"每行墨迹数的方差"，方差最大者就是摆正的角度。
+    纯 PIL+numpy，一次约 60~120 ms（比 magick 探角快 3 倍以上）。"""
+    if not HAVE_PIL:
+        return None, None
+    try:
+        im = Image.open(path)
+        im.draft("L", (900, 900))
+        im = im.convert("L")
+        w, h = im.size
+        k = 700.0 / max(w, h)
+        if k < 1.0:
+            im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.BILINEAR)
+        a = np.asarray(im)
+        cut = max(200, min(240, np.percentile(a, 12)))
+        bin_im = Image.fromarray(((a <= cut).astype(np.uint8)) * 255)
+
+        def score(ang):
+            r = bin_im if ang == 0 else bin_im.rotate(ang, resample=Image.NEAREST, expand=False)
+            return float(np.var((np.asarray(r) < 128).sum(axis=1)))
+
+        s0 = score(0.0)
+        best_a, best_s = 0.0, s0
+        step = coarse
+        ang = -lo
+        while ang <= lo + 1e-9:
+            if abs(ang) > 1e-9:
+                sc = score(ang)
+                if sc > best_s:
+                    best_a, best_s = ang, sc
+            ang += step
+        # 细化
+        for d in (-4, -3, -2, -1, 1, 2, 3, 4):
+            cand = best_a + d * fine
+            sc = score(cand)
+            if sc > best_s:
+                best_a, best_s = cand, sc
+        straight = s0 >= best_s * 0.98
+        return float(best_a), bool(straight)
+    except Exception:
+        return None, None
+
+
 def looks_straight(path, margin=0.98):
     """判断"这一页本来就很直"（<≈0.2°）：不需要重编码。
 
@@ -446,6 +491,45 @@ def encode_with_magick(src, dst, dpi):
     return ms, "magick-q%s" % CFG["JPEG_QUALITY"]
 
 
+def encode_with_pillow(src, dst, dpi, angle=None):
+    """纯 Pillow 后端：估角 → 旋转（双三次）→ libjpeg-turbo 编码 → 写回 JFIF DPI。"""
+    if not HAVE_PIL:
+        raise RuntimeError("没有 Pillow")
+    t0 = time.time()
+    kind, bgc = page_kind(src)
+    im = Image.open(src)
+    im = im.convert("RGB")
+    used = "none"
+    if cfg_bool("DESKEW"):
+        if angle is None:
+            angle, _ = estimate_angle(src)
+        if angle is not None and abs(angle) >= cfg_float("SKIP_TINY_ANGLE", 0.2):
+            bg = (255, 255, 255) if bgc is None else tuple(int(v) for v in bgc)
+            im = im.rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor=bg)
+            used = "rot%.2f" % angle
+    q = int(cfg_float("PILLOW_QUALITY", 85))
+    ss = (CFG.get("PILLOW_SUBSAMPLING") or "444").strip()
+    sub = 0 if ss == "444" else (1 if ss in ("422", "440") else 2)
+    im.save(dst, "JPEG", quality=q, subsampling=sub, optimize=True, dpi=(dpi[0], dpi[1]))
+    with open(dst, "rb") as f:
+        data = f.read()
+    fixed = set_jfif_dpi(data, dpi[0], dpi[1])
+    if fixed != data:
+        with open(dst, "wb") as f:
+            f.write(fixed)
+    return int((time.time() - t0) * 1000), "pillow-q%d-%s" % (q, ss)
+
+
+def encoder_label():
+    """当前实际会用的编码器（healthz 和启动日志都显示这个）"""
+    if cfg_bool("JPEGLI") and HAVE_JPEGLI:
+        return "jpegli-q%s-%s-p%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"], CFG["JPEGLI_PROGRESSIVE"])
+    eng = (CFG.get("DESKEW_ENGINE") or "auto").strip().lower()
+    if eng == "pillow" or (eng == "auto" and not HAVE_MAGICK):
+        return "pillow-q%s-%s" % (CFG.get("PILLOW_QUALITY", "85"), CFG.get("PILLOW_SUBSAMPLING", "444"))
+    return "magick-q" + CFG["JPEG_QUALITY"]
+
+
 def process(raw, dpi_override=None, always=False):
     t_all = time.time()
     res = {"ok": True, "in_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()[:16],
@@ -471,12 +555,12 @@ def process(raw, dpi_override=None, always=False):
                 res["ops"] = ["skip:photo"]
                 res["ms"] = int((time.time() - t_all) * 1000)
                 return res, None
-            straight = looks_straight(src)
-            if straight is None:
-                ang = magick_probe_angle(src)
-                straight = (ang is not None and abs(ang) < cfg_float("SKIP_TINY_ANGLE", 0.2))
-                if ang is not None:
-                    res["angle"] = round(ang, 3)
+            angle, straight = estimate_angle(src)
+            if straight is None:                      # 没有 Pillow 才退回 magick 探角
+                angle = magick_probe_angle(src)
+                straight = (angle is not None and abs(angle) < cfg_float("SKIP_TINY_ANGLE", 0.2))
+            if angle is not None:
+                res["angle"] = round(angle, 3)
             if straight:
                 res["ops"] = ["skip:straight"]
                 res["ms"] = int((time.time() - t_all) * 1000)
@@ -484,16 +568,23 @@ def process(raw, dpi_override=None, always=False):
 
         # 2) 编码
         use_jpegli = cfg_bool("JPEGLI") and HAVE_JPEGLI
+        engine = (CFG.get("DESKEW_ENGINE") or "auto").strip().lower()
+        use_pillow = (not use_jpegli) and (engine == "pillow" or (engine == "auto" and not HAVE_MAGICK))
         enc_ms = 0
         try:
             if use_jpegli:
                 enc_ms, enc = encode_with_jpegli(src, dst, dpi)
+            elif use_pillow:
+                enc_ms, enc = encode_with_pillow(src, dst, dpi, angle)
             else:
                 enc_ms, enc = encode_with_magick(src, dst, dpi)
         except Exception as e:
-            # jpegli 挂了就退回 magick，保证这一页还是处理掉
+            # 编码器挂了就退回：pillow → magick → 直接 Pillow
             res["ops"].append("fallback:" + type(e).__name__)
-            enc_ms, enc = encode_with_magick(src, dst, dpi)
+            try:
+                enc_ms, enc = encode_with_magick(src, dst, dpi)
+            except Exception:
+                enc_ms, enc = encode_with_pillow(src, dst, dpi, angle)
 
         with open(dst, "rb") as f:
             out = f.read()
@@ -571,10 +662,11 @@ class Handler(BaseHTTPRequestHandler):
                 "pillow": HAVE_PIL,
                 "jpegli": HAVE_JPEGLI,
                 "jpegli_bin": JPEGLI_BIN or "",
-                "encoder": ("jpegli-q%s-%s-p%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"],
-                                                    CFG["JPEGLI_PROGRESSIVE"]))
-                           if (cfg_bool("JPEGLI") and HAVE_JPEGLI) else ("magick-q" + CFG["JPEG_QUALITY"]),
+                "encoder": encoder_label(),
                 "deskew": cfg_bool("DESKEW"),
+                "deskew_engine": ("jpegli" if (cfg_bool("JPEGLI") and HAVE_JPEGLI)
+                                  else ("pillow" if ((CFG.get("DESKEW_ENGINE") or "auto").lower() == "pillow"
+                                                     or not HAVE_MAGICK) else "magick")),
                 "threshold": CFG["DESKEW_THRESHOLD"],
                 "dpi_policy": "按原图写回 JFIF",
                 "uptime_s": int(time.time() - START),
@@ -675,6 +767,9 @@ def main():
                                  ("（启用：q%s/%s，-p%s）" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"],
                                                                CFG["JPEGLI_PROGRESSIVE"])
                                   if cfg_bool("JPEGLI") else "（未启用）")), flush=True)
+    print("  纠偏后端: %s" % (("jpegli" if (cfg_bool("JPEGLI") and HAVE_JPEGLI)
+                              else ("pillow" if ((CFG.get("DESKEW_ENGINE") or "auto").lower() == "pillow"
+                                                 or not HAVE_MAGICK) else "magick"))), flush=True)
     print("  纠偏阈值 %s / 小角度(<%s°)不重编码 / DPI 按原图写回" %
           (CFG["DESKEW_THRESHOLD"], CFG["SKIP_TINY_ANGLE"]), flush=True)
     try:

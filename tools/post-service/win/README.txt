@@ -33,9 +33,17 @@
   （这条是加过的，重装系统后需要重新加。）
 
 【实测（SMX-3，200dpi A4 彩色页）】
-  直页（无需纠偏） : 132 ms，回 skip:straight，原文件不动
-  2.5° 倾斜页      : 约 1.9 s，720,814 B → 433,574 B，输出 DPI 200×200（JFIF 写回）
-  对比 Mac(M4)     : 同类页约 0.5 s；这台老机器慢约 4 倍，建议作为备用/低负载服务
+  直页（无需纠偏） : 135 ms，回 skip:straight，原文件不动
+  2.5° 倾斜页      : **674~855 ms**（Pillow 后端）／1893 ms（ImageMagick 后端）
+                     720,814 B → 512,503 B，输出 DPI 200×200（JFIF 写回）
+  对比 Mac(M4)     : 同类页约 0.5 s（jpegli）
+  结论：这台开了 Pillow 后端后约 0.7 s/页，能跟上本机 0.86 s/页的扫描节奏。
+
+【后端怎么选（settings.conf）】
+  DESKEW_ENGINE=pillow   纯 Pillow：估角+旋转+libjpeg-turbo 编码，老机器上最快（当前就是它）
+  DESKEW_ENGINE=magick   交给 ImageMagick（-deskew 40%），慢约 2.5 倍，但和 mac.py 完全同一条命令
+  DESKEW_ENGINE=auto     有 magick 就用 magick
+  PILLOW_QUALITY / PILLOW_SUBSAMPLING   Pillow 后端的质量与采样（默认 85 / 444）
 
 【注意】
   - 这台没有 jpegli，`settings.conf` 里 `JPEGLI=0`；想要 jpegli 只能在 Mac 上跑；
