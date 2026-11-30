@@ -160,6 +160,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
+    def handle(self):
+        # ScandTool 侧是 keep-alive 长连接，收尾时可能直接断开；
+        # 这里吞掉"对端重置"，否则日志里会刷一堆无关的 ConnectionResetError。
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
     def _send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
