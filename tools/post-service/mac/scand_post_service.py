@@ -49,7 +49,8 @@ DEFAULTS = {
     "MAGICK": "/opt/homebrew/bin/magick",
     "JPEGLI": "1",              # 1=用 jpegli 编码 0=ImageMagick
     "JPEGLI_QUALITY": "92",
-    "JPEGLI_SUBSAMPLING": "444",   # 444（文档/彩色文字推荐）/ 420（更小）
+    "JPEGLI_SUBSAMPLING": "444",   # 444（文档/彩色文字推荐）/ 440 / 422 / 420（更小）
+    "JPEGLI_PROGRESSIVE": "2",     # jpegli 的 -p：2=渐进式（默认）、0=基线式（老软件兼容）
     "JPEG_QUALITY": "85",       # 关闭 jpegli 时用的质量
     "SKIP_TINY_ANGLE": "0.2",   # 角度小于此值不重编码
     "LARGE_ANGLE_WARN": "2.0",
@@ -388,11 +389,12 @@ def encode_with_jpegli(src, dst, dpi):
     bg = "white" if bgc is None else "rgb(%d,%d,%d)" % bgc
     q = CFG["JPEGLI_QUALITY"]
     ss = CFG["JPEGLI_SUBSAMPLING"]
+    p = CFG["JPEGLI_PROGRESSIVE"]
     p1 = magick_ppm_stdout(src, bg)
     t0 = time.time()
     try:
         p2 = subprocess.run([os.path.join(JPEGLI_BIN, "cjpegli"), "-", dst, "-q", q,
-                             "--chroma_subsampling", ss],
+                             "--chroma_subsampling", ss, "-p", p],
                             stdin=p1.stdout, capture_output=True, env=jpegli_env(), timeout=180)
     finally:
         try:
@@ -412,7 +414,7 @@ def encode_with_jpegli(src, dst, dpi):
     if fixed != data:
         with open(dst, "wb") as f:
             f.write(fixed)
-    return ms, "jpegli-q%s-%s" % (q, ss)
+    return ms, "jpegli-q%s-%s-p%s" % (q, ss, p)
 
 
 def encode_with_magick(src, dst, dpi):
@@ -560,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
                 "magick": HAVE_MAGICK,
                 "jpegli": HAVE_JPEGLI,
                 "jpegli_bin": JPEGLI_BIN or "",
-                "encoder": ("jpegli-q%s-%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"]))
+                "encoder": ("jpegli-q%s-%s-p%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"],
+                                                    CFG["JPEGLI_PROGRESSIVE"]))
                            if (cfg_bool("JPEGLI") and HAVE_JPEGLI) else ("magick-q" + CFG["JPEG_QUALITY"]),
                 "deskew": cfg_bool("DESKEW"),
                 "threshold": CFG["DESKEW_THRESHOLD"],
@@ -636,7 +639,8 @@ def main():
     print("scand-post %s 监听 %s:%d" % (VERSION, bind, port), flush=True)
     print("  ImageMagick: %s" % ("有" if HAVE_MAGICK else "没有！（纠偏不可用）"), flush=True)
     print("  jpegli     : %s" % ((JPEGLI_BIN if HAVE_JPEGLI else "无") +
-                                 ("（启用：q%s/%s）" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"])
+                                 ("（启用：q%s/%s，-p%s）" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"],
+                                                               CFG["JPEGLI_PROGRESSIVE"])
                                   if cfg_bool("JPEGLI") else "（未启用）")), flush=True)
     print("  纠偏阈值 %s / 小角度(<%s°)不重编码 / DPI 按原图写回" %
           (CFG["DESKEW_THRESHOLD"], CFG["SKIP_TINY_ANGLE"]), flush=True)

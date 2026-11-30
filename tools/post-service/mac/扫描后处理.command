@@ -109,16 +109,28 @@ toggle_encoder() {
 show_log() { echo "---- $LOGFILE 最后 25 行 ----"; tail -25 "$LOGFILE" 2>/dev/null || echo "(没有日志)"; }
 
 set_quality() {
-  echo "当前：q$JQ / 采样 $JSS，输出约 $([ "$JQ" = "90" ] && echo "0.67" || ([ "$JQ" = "92" ] && echo "0.86" || echo "1.07")) MB/页（200dpi A4 彩色）"
-  echo "  1) q90 / 420   体积最小（比 ImageMagick q85 还小一点），质量已优于旧路径"
-  echo "  2) q92 / 444   文档/彩色文字推荐（默认），体积约 +23%"
-  echo "  3) q95 / 444   最接近原图，体积约 +53%"
-  printf "选择 [1-3]: "
+  echo "当前：q$JQ / 采样 $JSS / 渐进式 -p$(get_cfg JPEGLI_PROGRESSIVE)"
+  echo "  （200dpi A4 彩色页、3° 倾斜时的实测体积，供参考）"
+  echo "  1) q90 / 420   674 KB   体积最小（比 ImageMagick q85 还小 4%），色度被抽稀"
+  echo "  2) q90 / 444   约 765 KB 体积小 + 全色度，字边和红章最划算"
+  echo "  3) q92 / 444   864 KB   默认，文字最干净"
+  echo "  4) q95 / 444  1071 KB   最接近原图"
+  echo "  5) 自定义（自己输入 q 与采样）"
+  printf "选择 [1-5]: "
   read -r q
   case "$q" in
     1) set_cfg JPEGLI_QUALITY 90; set_cfg JPEGLI_SUBSAMPLING 420 ;;
-    2) set_cfg JPEGLI_QUALITY 92; set_cfg JPEGLI_SUBSAMPLING 444 ;;
-    3) set_cfg JPEGLI_QUALITY 95; set_cfg JPEGLI_SUBSAMPLING 444 ;;
+    2) set_cfg JPEGLI_QUALITY 90; set_cfg JPEGLI_SUBSAMPLING 444 ;;
+    3) set_cfg JPEGLI_QUALITY 92; set_cfg JPEGLI_SUBSAMPLING 444 ;;
+    4) set_cfg JPEGLI_QUALITY 95; set_cfg JPEGLI_SUBSAMPLING 444 ;;
+    5)
+      printf "质量 q (1-100，常用 88~96): "; read -r cq
+      printf "采样 (444/440/422/420，默认 444): "; read -r cs
+      case "$cq" in ''|*[!0-9]*) echo "质量不是数字，没改。"; return ;; esac
+      if [ "$cq" -lt 1 ] || [ "$cq" -gt 100 ]; then echo "质量超出范围，没改。"; return; fi
+      case "$cs" in 444|440|422|420) ;; '') cs=444 ;; *) echo "采样只能是 444/440/422/420，没改。"; return ;; esac
+      set_cfg JPEGLI_QUALITY "$cq"; set_cfg JPEGLI_SUBSAMPLING "$cs"
+      ;;
     *) echo "没改。"; return ;;
   esac
   JQ="$(get_cfg JPEGLI_QUALITY)"; JSS="$(get_cfg JPEGLI_SUBSAMPLING)"

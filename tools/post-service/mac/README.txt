@@ -36,6 +36,7 @@ ScandTool 每归档一页就把 JPEG 发过来，这边纠偏（可选 jpegli �
   编码器            输出体积      编码耗时    整页耗时      输出 DPI
   ImageMagick q85    702 KB      382 ms     434 ms      200×200
   jpegli q90 / 420   674 KB      415 ms     472 ms      200×200   ← 体积最小
+  jpegli q90 / 444   765 KB      424 ms     523 ms      200×200   ← 体积小 + 全色度
   jpegli q92 / 444   864 KB      436 ms     495 ms      200×200   ← 默认
   jpegli q95 / 444  1071 KB      443 ms     499 ms      200×200
   直的页（<≈0.2°）  不动          0 ms        63 ms      —          ← skip:straight，一个字节都不改
@@ -45,6 +46,9 @@ ScandTool 每归档一页就把 JPEG 发过来，这边纠偏（可选 jpegli �
 
   结论：加 jpegli 只多花 40~60 ms/页（相对 ImageMagick），而 q90/420 的体积比旧路径还小 4%；
         直页因为新加的"直页检测"反而更快（63 ms，以前要 ~500 ms 才判断完）。
+
+  补充：jpegli 默认 progressive（-p 2）。若某个老看图/老系统对渐进式不友好，
+        在 settings.conf 里把 JPEGLI_PROGRESSIVE 改成 0（基线式），体积会略大一点。
 
 【常见问题】
   - 端口被占：菜单里先 2 停止，再 1 启动。
