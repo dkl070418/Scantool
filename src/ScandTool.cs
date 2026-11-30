@@ -25,7 +25,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.0.7";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.0.8";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -450,6 +450,67 @@ namespace ScandTool
                 try { File.AppendAllText(sf, line + Environment.NewLine, Encoding.UTF8); } catch { }
             };
             w("=== selftest start: " + what + " ===");
+            if (what == "archive")
+            {
+                // 归档自检：不接扫描仪，用假文件验证「边扫边归档」的命名规则、页号连续性、防撞名
+                string root = Path.Combine(Program.Base, "temp", "selftest-archive");
+                try
+                {
+                    if (Directory.Exists(root)) Directory.Delete(root, true);
+                    string staging = Path.Combine(root, "staging");
+                    Directory.CreateDirectory(staging);
+                    const string vol = "9999999";
+                    int total = 25;
+                    for (int i = 1; i <= total; i++)
+                        File.WriteAllText(Path.Combine(staging, i.ToString("0000") + ".jpg"), "fake-page-" + i);
+
+                    // 场景 1：每 10 页归档一次（10 + 10 + 5），起始页号 100
+                    string target = Path.Combine(root, "out", vol);
+                    int page = 100, lastPage = 99;
+                    var failed = new List<string>();
+                    var all = Directory.GetFiles(staging)
+                        .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
+                    foreach (var chunk in new[] { 10, 10, 5 })
+                    {
+                        var part = all.Take(chunk).ToList();
+                        all = all.Skip(chunk).ToList();
+                        var dsts = Archiver.Flush(part, target, vol, ref page, ref lastPage, failed);
+                        w("flush " + part.Count + " 页 → 成功 " + dsts.Count + "，下一页号 " + page + "，本批末页 " + lastPage);
+                    }
+                    var got = Directory.GetFiles(target).Select(Path.GetFileName)
+                        .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+                    var expect = Enumerable.Range(100, total).Select(n => vol + "-" + n + ".jpg").ToList();
+                    bool okCount = got.Count == total;
+                    bool okSeq = got.SequenceEqual(expect);
+                    bool okStaging = Directory.GetFiles(staging).Length == 0;
+                    w("产物 " + got.Count + " 个（期望 " + total + "）首尾 " + (got.Count > 0 ? got.First() + " … " + got.Last() : "<空>"));
+                    w("页号连续=" + okSeq + " 暂存区已清空=" + okStaging + " 失败=" + failed.Count);
+
+                    // 场景 2：目标目录里已经有 9999999-100.jpg，应从 101 开始接着放（不能覆盖）
+                    string target2 = Path.Combine(root, "out2", vol);
+                    Directory.CreateDirectory(target2);
+                    File.WriteAllText(Path.Combine(target2, vol + "-100.jpg"), "existing");
+                    for (int i = 1; i <= 2; i++)
+                        File.WriteAllText(Path.Combine(staging, i.ToString("0000") + ".jpg"), "again-" + i);
+                    int p2 = 100, l2 = 99;
+                    var f2 = new List<string>();
+                    var d2 = Archiver.Flush(Directory.GetFiles(staging).OrderBy(x => x).ToList(), target2, vol, ref p2, ref l2, f2);
+                    var got2 = Directory.GetFiles(target2).Select(Path.GetFileName).OrderBy(x => x).ToList();
+                    bool okNoOverwrite = got2.Contains(vol + "-100.jpg") && got2.Contains(vol + "-101.jpg") && got2.Contains(vol + "-102.jpg")
+                                         && File.ReadAllText(Path.Combine(target2, vol + "-100.jpg")) == "existing";
+                    w("撞名处理：产物 " + string.Join(",", got2) + "　原有页未被覆盖=" + okNoOverwrite);
+
+                    bool pass = okCount && okSeq && okStaging && failed.Count == 0 && okNoOverwrite;
+                    w(pass ? "RESULT: PASS (archive)" : "RESULT: FAIL (archive)");
+                }
+                catch (Exception ex) { w("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message); }
+                finally
+                {
+                    try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+                    File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8);
+                }
+                return;
+            }
             if (what == "twain")
             {
                 // 纯驱动自检：开 DSM、列数据源、把 base.dsi 用 CUSTOMDSDATA 下发（不需要纸、不启动扫描）
@@ -719,6 +780,46 @@ namespace ScandTool
         void ApplyProfileXml(string xml);          // TWAIN 用：把 .dsi 内容直接交给驱动；ScandAll 版忽略
         void BatchScan(string tmpFolder, IntPtr hwnd);
         void ShowDriverDialog(IntPtr hwnd);
+        // 每写完一页就回调一次（参数是该页在暂存区的完整路径）；
+        // 用于「边扫边归档」：攒够 N 页就把它们改名进卷目录。引擎不支持逐页回调时保持 null（如 ScandAll 版）。
+        Action<string> PageSaved { get; set; }
+    }
+
+    // ---------------- 归档：暂存区 → 卷目录改名 ----------------
+    // 抽成单独一个类的原因：分批归档和「批次结束/中断」的收尾必须用同一套命名规则，
+    // 而且可以用 --selftest archive 在不接扫描仪的情况下验证页号连续性。
+    static class Archiver
+    {
+        // 把 files 按顺序搬进 target，命名 <vol>-<page>.jpg；page 自增，lastPage 记最后一页的页号。
+        // 返回成功搬走的完整路径（按摆放顺序）；失败的留在原处并放进 failed。
+        // 失败时不推进页号：宁可让这一页稍后落到后排（页号仍连续），也不留窟窿。
+        public static List<string> Flush(IEnumerable<string> files, string target, string vol,
+                                         ref int page, ref int lastPage, List<string> failed)
+        {
+            var dsts = new List<string>();
+            if (files == null) return dsts;
+            if (failed == null) failed = new List<string>();
+            foreach (var f in files)
+            {
+                if (string.IsNullOrEmpty(f) || !File.Exists(f)) continue;
+                if (!Directory.Exists(target)) Directory.CreateDirectory(target);
+                string dst = Path.Combine(target, vol + "-" + page + ".jpg");
+                while (File.Exists(dst)) { page++; dst = Path.Combine(target, vol + "-" + page + ".jpg"); }
+                bool ok = false;
+                for (int attempt = 1; attempt <= 3 && !ok; attempt++)
+                {
+                    try { File.Move(f, dst); ok = true; }
+                    catch (Exception ex)
+                    {
+                        if (attempt == 3) Log.W("[archive] 归档失败 " + Path.GetFileName(f) + " → " + Path.GetFileName(dst) + "：" + ex.Message);
+                        else { try { Thread.Sleep(200); } catch { } }
+                    }
+                }
+                if (ok) { dsts.Add(dst); lastPage = page; page++; }
+                else failed.Add(f);
+            }
+            return dsts;
+        }
     }
 
     class Scanner : IScanEngine
@@ -726,6 +827,7 @@ namespace ScandTool
         Assembly asm; Type tBP, tScan; object bp, sc;
         public string EngineName { get { return "ScandAll PRO API"; } }
         public void ApplyProfileXml(string xml) { }     // ScandAll 版靠 public_profiles 里的 .ini/.dsi，不需要单独下发
+        public Action<string> PageSaved { get; set; }    // ScandAll 自己写盘，没有逐页回调 → 保持 null，批次结束统一归档
         public void SetFilter(string keywords) { }      // ScandAll 的 GetScannerList 本来就只返回它认得的机器
         public void SetFilter(string keywords, bool allowFallback) { }
 
@@ -1137,6 +1239,8 @@ namespace ScandTool
         Label lblCrop, lblCropHint;
         NumericUpDown numAutoFinishSec;   // 续扫提示自动完成的等待秒数（AutoFinishWait）
         Label lblAutoFinishSec;
+        NumericUpDown numArchiveEvery;    // 边扫边归档：每 N 页写一次卷目录（1=每页都归档）
+        Label lblArchiveEvery, lblArchiveEveryHint;
         ComboBox cboHoleFill, cboHoleMode;
         ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
@@ -1235,6 +1339,15 @@ namespace ScandTool
             cboFeeder.Items.AddRange(new object[] { "正面（单面）", "背面", "双面" });
             cboFeeder.SelectedIndexChanged += (s, e) => SaveCfg();
             g2.Controls.Add(cboFeeder);
+
+            // 边扫边归档：每 N 页把已扫页改名进卷目录（1 = 每页立刻归档）
+            lblArchiveEvery = new Label { Text = "每", Left = 268, Top = 60, AutoSize = true };
+            g2.Controls.Add(lblArchiveEvery);
+            numArchiveEvery = new NumericUpDown { Left = 292, Top = 56, Width = 52, Minimum = 1, Maximum = 500, Value = 10 };
+            numArchiveEvery.ValueChanged += (s, e) => { if (!loading) SaveCfg(); };
+            g2.Controls.Add(numArchiveEvery);
+            lblArchiveEveryHint = new Label { Text = "页归档一次", Left = 348, Top = 60, AutoSize = true };
+            g2.Controls.Add(lblArchiveEveryHint);
             Controls.Add(g2);
 
             // ---------- 漂白设定 ----------
@@ -1493,6 +1606,7 @@ namespace ScandTool
             btnDeep.Name = "btnDeep";
             txtLog.Name = "txtLog"; txtVolume.Name = "txtVolume"; txtOutRoot.Name = "txtOutRoot";
             numPage.Name = "numPage"; numHighlight.Name = "numHighlight"; numJpeg.Name = "numJpeg";
+            numArchiveEvery.Name = "numArchiveEvery";
             cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed";
             cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
             cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth";
@@ -1509,6 +1623,7 @@ namespace ScandTool
             txtOutRoot.Text = cfg.Get("OutRoot", @"E:\扫描专区");
             numHighlight.Value = Math.Max(0, Math.Min(255, cfg.GetInt("Highlight", 215)));
             numJpeg.Value = Math.Max(1, Math.Min(7, cfg.GetInt("JpegQuality", 7)));
+            numArchiveEvery.Value = Math.Max(1, Math.Min(500, cfg.GetInt("ArchiveEvery", 10)));
             string dpi = cfg.Get("Dpi", "200");
             if (!cboDpi.Items.Contains(dpi)) dpi = "200";
             cboDpi.SelectedItem = dpi;
@@ -1757,7 +1872,7 @@ namespace ScandTool
                     : "⚠ ScandAll PRO 正在运行 —— 扫描前需要关掉它（或用「深度复位」一键清理）。");
             AddLog("参数映射：色调自动=4352，色调预设=41021（5普通/1柔和），多页进纸=32817，白平衡跟踪=40995，清除颜色=40985，光滑度=40960(自动)+41061(白色)，进纸来源=4115+32818（可在 config.ini 调整）");
             AddLog("[cfg] 读入: " + cfg.Dump());
-            AddLog("[cfg] 控件: JPG=" + (int)numJpeg.Value + " DPI=" + (cboDpi.SelectedItem ?? "<null>") + " 多页=" + chkMultiFeed.Checked + " 连续=" + chkContinue.Checked + " 自动=" + AutoMode + " 预设=" + cfg.GetInt("TonePreset", 5) + " 漂白=" + (int)numHighlight.Value + " 白平衡=" + (cboWb.SelectedItem ?? "<null>") + " 清除颜色=" + (cboDrop.SelectedItem ?? "<null>") + "/光滑度" + (int)numSmooth.Value + " 右侧面板=" + (pnlAdv.Visible ? "展开" : "收起") + " 卷号=" + txtVolume.Text + " 页号=" + (int)numPage.Value);
+            AddLog("[cfg] 控件: JPG=" + (int)numJpeg.Value + " DPI=" + (cboDpi.SelectedItem ?? "<null>") + " 多页=" + chkMultiFeed.Checked + " 连续=" + chkContinue.Checked + " 归档=" + (int)numArchiveEvery.Value + "页/次 自动=" + AutoMode + " 预设=" + cfg.GetInt("TonePreset", 5) + " 漂白=" + (int)numHighlight.Value + " 白平衡=" + (cboWb.SelectedItem ?? "<null>") + " 清除颜色=" + (cboDrop.SelectedItem ?? "<null>") + "/光滑度" + (int)numSmooth.Value + " 右侧面板=" + (pnlAdv.Visible ? "展开" : "收起") + " 卷号=" + txtVolume.Text + " 页号=" + (int)numPage.Value);
             HotkeyInit();
             ApplyAutoFinish();
             RefreshSnapList();
@@ -1783,6 +1898,7 @@ namespace ScandTool
             cfg.Set("Page", ((int)numPage.Value).ToString());
             cfg.Set("Highlight", ((int)numHighlight.Value).ToString());
             cfg.Set("JpegQuality", ((int)numJpeg.Value).ToString());
+            cfg.Set("ArchiveEvery", ((int)numArchiveEvery.Value).ToString());
             cfg.Set("Dpi", (string)cboDpi.SelectedItem ?? "200");
             cfg.Set("MultiFeed", chkMultiFeed.Checked ? "1" : "0");
             cfg.Set("Continue", chkContinue.Checked ? "1" : "0");
@@ -2150,58 +2266,82 @@ namespace ScandTool
             Directory.CreateDirectory(target);
             Ui(() => btnScan.Text = "扫描中…");   // 整个扫描过程统一显示「扫描中…」
 
+            // ---- 边扫边归档 ----
+            // TWAIN 引擎每写完一页就回调 PageSaved，这里攒够 every 页就把它们改名进卷目录。
+            // 好处：扫描过程中资源管理器里就能看到正式文件，可以边扫边抽查；
+            //       中途崩掉也只影响最后不足 every 页的命名（不足的部分由批次收尾补上）。
+            // ScandAll 引擎没有逐页回调，仍然是批次结束统一归档。
+            int every = Math.Max(1, Math.Min(500, cfg.GetInt("ArchiveEvery", 10)));
+            var pending = new List<string>();
+            int page = startPage, moved = 0, lastPage = startPage - 1;
+            var failedAll = new List<string>();
+
+            Action flushPending = () =>
+            {
+                if (pending.Count == 0) return;
+                var batchFiles = new List<string>(pending);
+                pending.Clear();
+                var failed = new List<string>();
+                var dsts = Archiver.Flush(batchFiles, target, vol, ref page, ref lastPage, failed);
+                failedAll.AddRange(failed);
+                moved += dsts.Count;
+                foreach (var d in dsts) { string nm = Path.GetFileName(d); Ui(() => AddLog("  → " + nm)); }
+                foreach (var f in failed)
+                {
+                    string nm = Path.GetFileName(f);
+                    Ui(() => AddLog("  ✗ 归档失败（留在暂存区）：" + nm));
+                }
+                if (dsts.Count > 0)
+                {
+                    int p = lastPage;
+                    // 这是工具自己推进页号，不能算成"用户手改"，否则换卷号后不会重算
+                    Ui(() =>
+                    {
+                        suppressPageEvent = true;
+                        numPage.Value = Math.Min((decimal)p + 1, numPage.Maximum);
+                        suppressPageEvent = false;
+                        btnScan.Text = "扫描中… 已归档 " + moved + " 页";
+                    });
+                }
+            };
+
             var sw = Stopwatch.StartNew();
             bool scanOk = true;
             lastAborted = false; lastSalvaged = 0;
+            if (every > 1) Ui(() => AddLog("[归档] 边扫边归档：每 " + every + " 页写一次卷目录"));
+            scanner.PageSaved = p => { pending.Add(p); if (pending.Count >= every) flushPending(); };
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
             catch (Exception ex)
             {
                 scanOk = false; lastAborted = true;
                 Ui(() => AddLog("扫描中断：" + Scanner.Describe(ex) + Scanner.Hint(ex)));
             }
+            finally { scanner.PageSaved = null; }
             Ui(() => AddLog("扫描" + (scanOk ? "结束" : "中断") + "，用时 " + Math.Round(sw.Elapsed.TotalSeconds, 1) + " 秒"));
 
-            // 无论扫描是否正常结束，都把暂存区里已经生成的页归档（中断/卡纸时抢救已扫页）
+            // 收尾：先把不足 every 页的余数归档，再把暂存区里剩下的（中断时已落盘的、或 ScandAll 引擎写的）一并归档
+            flushPending();
             var files = Directory.GetFiles(Program.StagingDir)
                 .Where(f => Regex.IsMatch(Path.GetExtension(f), @"\.(jpe?g|tif?f|png|bmp)$", RegexOptions.IgnoreCase))
                 .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
-            if (files.Count == 0)
+            if (files.Count > 0)
+            {
+                var failed2 = new List<string>();
+                var dsts2 = Archiver.Flush(files, target, vol, ref page, ref lastPage, failed2);
+                failedAll.AddRange(failed2);
+                moved += dsts2.Count;
+                foreach (var d in dsts2) { string nm = Path.GetFileName(d); Ui(() => AddLog("  → " + nm)); }
+            }
+
+            if (moved == 0)
             {
                 Ui(() => AddLog(scanOk ? "没有扫到页面（纸道可能是空的）。" : "中断时暂存区里没有可用页面。"));
                 Ui(() => btnScan.Text = scanOk ? "无输出" : "已中断");
                 return;
             }
-
-            int page = startPage, moved = 0, lastPage = startPage - 1;
-            foreach (var f in files)
-            {
-                string dst = Path.Combine(target, vol + "-" + page + ".jpg");
-                while (File.Exists(dst)) { page++; dst = Path.Combine(target, vol + "-" + page + ".jpg"); }
-                try
-                {
-                    File.Move(f, dst);
-                    moved++;
-                    lastPage = page;
-                    int p = page;
-                    // 这是工具自己推进页号，不能算成"用户手改"，否则换卷号后不会重算
-                    Ui(() =>
-                    {
-                        AddLog("  → " + Path.GetFileName(dst));
-                        suppressPageEvent = true;
-                        numPage.Value = Math.Min((decimal)p + 1, numPage.Maximum);
-                        suppressPageEvent = false;
-                    });
-                }
-                catch (Exception ex)
-                {
-                    string name = Path.GetFileName(f);
-                    Ui(() => AddLog("  ✗ 归档失败（留在暂存区）：" + name + "　" + ex.Message));
-                }
-                page++;
-            }
             lastSalvaged = moved;
-            if (moved != files.Count)
-                Ui(() => AddLog("⚠ 有 " + (files.Count - moved) + " 张没能归档，仍留在 " + Program.StagingDir));
+            if (failedAll.Count > 0)
+                Ui(() => AddLog("⚠ 有 " + failedAll.Count + " 张没能归档，仍留在 " + Program.StagingDir));
             Ui(() => AddLog((scanOk ? "完成" : "已抢救") + "：共 " + moved + " 张，页号 " + startPage + " → " + lastPage));
             Ui(() => btnScan.Text = (scanOk ? "完成 " : "抢救 ") + moved + " 张");
         }
@@ -3228,6 +3368,11 @@ namespace ScandTool
                 tipHint.SetToolTip(cboHoleMode, "标准：填充直径在8mm以下的装订孔；高级：填充直径在13mm以下的装订孔");
                 tipHint.SetToolTip(cboDpi, "循环 200/300/600/1200　" + Hk("HK_Dpi", "Alt+D"));
                 tipHint.SetToolTip(numJpeg, "循环 1..7　" + Hk("HK_Jpeg", "Alt+J"));
+                tipHint.SetToolTip(numArchiveEvery,
+                    "边扫边归档：每攒够 N 页就把它们从暂存区改名进卷目录（E:\\扫描专区\\<卷号>\\<卷号>-<页号>.jpg）。\r\n" +
+                    "1 = 每页立刻归档（输出目录里马上能看到，最直观）\r\n" +
+                    "10 = 默认，每 10 页写一批（写盘更成块，界面上偶尔跳一下）\r\n" +
+                    "扫描中断时，不足 N 页的余数会在批次结束时自动补归档，不会丢。");
 
                 LayoutHints();
             }
@@ -3255,6 +3400,10 @@ namespace ScandTool
                 if (lblSmooth != null && numSmooth != null) numSmooth.Left = lblSmooth.Right + 8;
                 if (numSmooth != null && lblSmoothHint != null) lblSmoothHint.Left = numSmooth.Right + 10;
                 if (lblFeeder != null && cboFeeder != null) cboFeeder.Left = lblFeeder.Right + 6;
+                // 边扫边归档（跟在「进纸来源」后面，避免热键助记符把标签撑宽后互相压盖）
+                if (cboFeeder != null && lblArchiveEvery != null) lblArchiveEvery.Left = cboFeeder.Right + 16;
+                if (lblArchiveEvery != null && numArchiveEvery != null) numArchiveEvery.Left = lblArchiveEvery.Right + 6;
+                if (numArchiveEvery != null && lblArchiveEveryHint != null) lblArchiveEveryHint.Left = numArchiveEvery.Right + 6;
                 // 消除装订孔：两个下拉左边缘对齐（标签宽度不同，取较宽的那个作为起点）
                 int holeLeft = 0;
                 if (lblHoleFill != null) holeLeft = Math.Max(holeLeft, lblHoleFill.Right + 8);

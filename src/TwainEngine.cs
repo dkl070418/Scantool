@@ -38,6 +38,7 @@ namespace ScandTool
         string wantedName = "";
         int jpegQuality = 7;          // 1..7，跟界面上「JPG 画质」一致
         string profileXml;            // 待下发的 .dsi 内容（MaterializeProfile 给的）
+        public Action<string> PageSaved { get; set; }   // 每页写完后的回调（边扫边归档用）
 
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr h);
@@ -259,7 +260,19 @@ namespace ScandTool
             EnsureSession();
             Directory.CreateDirectory(tmpFolder);
             var ds = EnsureSource();
+            // 序号接着暂存区已有的往后排：本批重试（或边扫边归档后还剩几页没搬走）时，
+            // 从 0001 重新数会把没搬走的页覆盖掉 —— 那是真丢页，必须避免。
             int seq = 0;
+            try
+            {
+                foreach (var f in Directory.GetFiles(tmpFolder, "*.jpg"))
+                {
+                    int n;
+                    if (int.TryParse(Path.GetFileNameWithoutExtension(f), out n) && n > seq) seq = n;
+                }
+                if (seq > 0) Log.W("[twain] 暂存区已有 " + seq + " 页，序号从 " + (seq + 1) + " 接着排");
+            }
+            catch { }
             bool done = false;
             bool aborted = false;
             EventHandler<DataTransferredEventArgs> onData = null;
@@ -279,6 +292,10 @@ namespace ScandTool
                         string path = Path.Combine(tmpFolder, seq.ToString("0000") + ".jpg");
                         SaveDib(e.NativeData, path);
                         Log.W("[twain] 收到第 " + seq + " 页 → " + Path.GetFileName(path));
+                        // 通知上层：这一页已经完整落盘，可以归档了（边扫边归档）。
+                        // 回调里若抛异常，绝不能让它冒到驱动线程里，否则整批扫描会被打断。
+                        var cb = PageSaved;
+                        if (cb != null) { try { cb(path); } catch (Exception ex) { Log.W("[twain] 归档回调异常（已吞掉，继续扫）：" + ex.Message); } }
                     }
                     catch (Exception ex) { Log.W("[twain] 存图失败：" + ex.Message); }
                 };
