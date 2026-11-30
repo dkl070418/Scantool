@@ -549,6 +549,7 @@ def process(raw, dpi_override=None, always=False):
             f.write(raw)
 
         # 1) 判要不要动（always=1 时强制编码：无损中间件模式下必须拿回一张 JPEG）
+        angle = None          # 注意：always=1 / DESKEW=0 时下面这段不会跑，必须先给默认值
         if cfg_bool("DESKEW") and not always:
             kind, _bg = page_kind(src)
             if kind == "photo":

@@ -4645,7 +4645,9 @@ namespace ScandTool
             if (postBatchOff) return;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             StartPostWorker();
-            int cap = Math.Max(10, cfg.GetInt("PostQueueMax", 500));
+            // 注意：这里的 cap 是"磁盘队列的硬上限"，不是界面上的「队列」
+            // （界面那个 PostQueueMax 表示内存里最多驻留几页，只对无损+内存缓冲模式生效）
+            int cap = Math.Max(100, cfg.GetInt("PostQueueHardMax", 2000));
             lock (postLock)
             {
                 if (postQueue.Count >= cap)
