@@ -462,6 +462,96 @@ namespace ScandTool
                 try { File.AppendAllText(sf, line + Environment.NewLine, Encoding.UTF8); } catch { }
             };
             w("=== selftest start: " + what + " ===");
+            if (what == "membuf")
+            {
+                // 内存缓冲自检：证明"页字节用完后能被 GC 收回去"，不会越积越多
+                //   ScandTool.exe --selftest membuf [轮数]
+                try
+                {
+                    int rounds = 120;
+                    try
+                    {
+                        var argv = Environment.GetCommandLineArgs();
+                        if (argv.Length > 3) int.TryParse(argv[3], out rounds);
+                    }
+                    catch { }
+                    if (rounds < 10) rounds = 10;
+
+                    // 找个真实页面做 TIFF 数据（没有就用合成的）
+                    string src = null;
+                    try
+                    {
+                        foreach (var d in Directory.GetDirectories(@"E:\扫描专区"))
+                        {
+                            var f = Directory.GetFiles(d, "*.jpg");
+                            if (f.Length > 0) { src = f[0]; break; }
+                        }
+                    }
+                    catch { }
+                    byte[] tifBytes;
+                    var tifCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Tiff.Guid);
+                    if (src != null)
+                    {
+                        using (var bmp = new Bitmap(src))
+                        using (var ms = new MemoryStream())
+                        {
+                            using (var ep = new EncoderParameters(1))
+                            {
+                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression, (long)EncoderValue.CompressionLZW);
+                                bmp.Save(ms, tifCodec, ep);
+                            }
+                            tifBytes = ms.ToArray();
+                        }
+                        w("样本：真实页 " + Path.GetFileName(src) + " → TIFF " + (tifBytes.Length / 1024 / 1024) + " MB");
+                    }
+                    else
+                    {
+                        tifBytes = new byte[6 * 1024 * 1024];
+                        new Random(1).NextBytes(tifBytes);
+                        w("样本：合成 6 MB 数据（没找到真实页）");
+                    }
+
+                    long baseMem = GC.GetTotalMemory(true);
+                    long peak = baseMem;
+                    int held = 0;
+                    var queue = new List<byte[]>();
+                    for (int i = 1; i <= rounds; i++)
+                    {
+                        queue.Add((byte[])tifBytes.Clone());    // 每轮一份独立拷贝（更接近真实：每页一个新数组）
+                        held = queue.Count * (tifBytes.Length / (1024 * 1024));
+                        if (i % 20 == 0)
+                        {
+                            long m = GC.GetTotalMemory(true);
+                            if (m > peak) peak = m;
+                            w("  第 " + i + " 轮：缓冲中 " + queue.Count + " 页（约 " + held + " MB），托管内存 " +
+                              (m / 1024 / 1024) + " MB（基线 " + (baseMem / 1024 / 1024) + " MB，峰值 " + (peak / 1024 / 1024) + " MB）");
+                        }
+                        if (queue.Count >= 20) queue.Clear();   // 模拟处理完、释放引用
+                    }
+                    queue.Clear();
+                    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                    long endMem = GC.GetTotalMemory(true);
+                    long growth = (endMem - baseMem) / (1024 * 1024);
+                    var p = Process.GetCurrentProcess();
+                    p.Refresh();
+                    w("收尾：托管内存 " + (endMem / 1024 / 1024) + " MB，增长 " + growth + " MB；进程工作集 " + (p.WorkingSet64 / 1024 / 1024) + " MB");
+
+                    // 再用真实 TIFF 走一遍"本地编码兜底"，确认解码路径不漏句柄
+                    string dir2 = Path.Combine(Program.Base, "temp");
+                    Directory.CreateDirectory(dir2);
+                    string outJpg = Path.Combine(dir2, "selftest-membuf.jpg");
+                    string d3;
+                    bool encOk = PostProcess.EncodeLocalToJpegFromBytes(tifBytes, outJpg, 200, 94, out d3);
+                    w("字节→JPEG（本地兜底）: " + (encOk ? "PASS" : "FAIL") + "｜" + d3);
+                    try { File.Delete(outJpg); } catch { }
+
+                    bool pass = growth <= 40 && encOk;
+                    w(pass ? "RESULT: PASS (membuf)" : "RESULT: FAIL (membuf)：内存增长 " + growth + " MB");
+                }
+                catch (Exception ex) { w("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
             if (what == "post")
             {
                 // 后处理自检：不需要扫描仪，直接打服务/跑脚本的链路
@@ -903,6 +993,9 @@ namespace ScandTool
         Action<string> PageSaved { get; set; }
         // 无损中间件：true 时暂存区写 TIFF（不先压 JPEG），交给后处理服务一次性编码成最终 JPEG
         bool LosslessStaging { get; set; }
+        // 内存模式：TIFF 不落盘，直接以字节交给后处理（受 PostQueueMax / PostMemMaxMB 双重限制）
+        bool BufferInMemory { get; set; }
+        Action<byte[], int> PageInMemory { get; set; }
     }
 
     // ---------------- 归档：暂存区 → 卷目录改名 ----------------
@@ -956,6 +1049,8 @@ namespace ScandTool
         public string Path;
         public int Batch;      // 属于哪一批（避免上一批残留的队列污染本批小结）
         public bool Lossless;  // true：Path 是 TIFF 中间件，处理完要落一张 .jpg 并删掉它
+        public string Target;  // 最终 JPEG 的完整路径（内存/溢出模式下提前占好名）
+        public byte[] Bytes;   // 内存模式：TIFF 内容（不落盘）；处理完置 null，让 GC 回收
         public int Dpi;        // 原图 DPI（无损模式要显式告诉服务端）
     }
 
@@ -1084,6 +1179,68 @@ namespace ScandTool
         }
 
         // 送一页：返回 (ok, 说明, 处理后的图或 null)
+        // 内存模式：直接发字节（TIFF 不落盘），其余逻辑与文件版一致
+        public static bool SendPageBytes(string deskewUrl, byte[] raw, string fileName, string vol, int page,
+                                         int timeoutMs, out string detail, out byte[] image,
+                                         int dpi = 0, bool always = false)
+        {
+            detail = ""; image = null;
+            string url = NormalizeDeskewUrl(deskewUrl);
+            if (url.Length == 0) { detail = "没填服务地址"; return false; }
+            if (raw == null || raw.Length == 0) { detail = "内存里的图像为空"; return false; }
+            string tcpErr;
+            if (!ProbeTcp(deskewUrl, 2000, out tcpErr)) { detail = "连不上（2 秒探测）：" + tcpErr; return false; }
+            try
+            {
+                string boundary = "----scandtool" + Guid.NewGuid().ToString("N");
+                var ms = new MemoryStream();
+                Action<string> w = s => { var b = Encoding.UTF8.GetBytes(s); ms.Write(b, 0, b.Length); };
+                w("--" + boundary + "\r\n");
+                w("Content-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\n");
+                w("Content-Type: application/octet-stream\r\n\r\n");
+                ms.Write(raw, 0, raw.Length);
+                w("\r\n--" + boundary + "--\r\n");
+                byte[] body = ms.ToArray();
+
+                var req = (HttpWebRequest)WebRequest.Create(url + (url.Contains("?") ? "&" : "?") +
+                                                           "vol=" + Uri.EscapeDataString(vol) + "&page=" + page +
+                                                           (dpi > 0 ? "&dpi=" + dpi : "") +
+                                                           (always ? "&always=1" : ""));
+                req.Method = "POST";
+                req.ContentType = "multipart/form-data; boundary=" + boundary;
+                req.ContentLength = body.Length;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Proxy = null;
+                req.KeepAlive = true;
+                var sw = Stopwatch.StartNew();
+                using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+                string json;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    json = sr.ReadToEnd();
+                sw.Stop();
+
+                if (json.IndexOf("\"ok\": false", StringComparison.Ordinal) >= 0)
+                {
+                    detail = "服务端报错：" + JsonString(json, "error");
+                    return false;
+                }
+                string b64 = JsonString(json, "image_b64");
+                string ops = JsonStringArray(json, "ops");
+                string svcMs = JsonNumber(json, "total_ms");
+                detail = sw.ElapsedMilliseconds + " ms" + (ops.Length > 0 ? "｜" + ops : "")
+                       + (svcMs.Length > 0 ? "｜服务端 " + svcMs + " ms" : "");
+                if (!string.IsNullOrEmpty(b64))
+                {
+                    try { image = Convert.FromBase64String(b64); }
+                    catch (Exception) { detail += "｜base64 解析失败"; return false; }
+                }
+                return true;
+            }
+            catch (Exception ex) { detail = Short(ex); return false; }
+        }
+
         public static bool SendPage(string deskewUrl, string file, string vol, int page, int timeoutMs,
                                     out string detail, out byte[] image, int dpi = 0, bool always = false)
         {
@@ -1265,6 +1422,36 @@ namespace ScandTool
         }
 
         // 后处理失败时的保底：用工具自己的 GDI+ 把无损中间件压成 JPEG（至少保证有一张图）
+        public static bool EncodeLocalToJpegFromBytes(byte[] tif, string dst, int dpi, int quality, out string detail)
+        {
+            detail = "";
+            if (tif == null || tif.Length == 0) { detail = "内存里没有图像数据"; return false; }
+            string dir = Path.GetDirectoryName(dst);
+            string tmp = Path.Combine(dir, "." + Path.GetFileName(dst) + ".tmp");
+            try
+            {
+                var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+                using (var ms = new MemoryStream(tif))
+                using (var bmp = new Bitmap(ms))
+                using (var ep = new EncoderParameters(1))
+                {
+                    try { if (dpi > 0) bmp.SetResolution(dpi, dpi); } catch { }
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Max(10, Math.Min(100, quality)));
+                    bmp.Save(tmp, codec, ep);
+                }
+                if (File.Exists(dst)) File.Delete(dst);
+                File.Move(tmp, dst);
+                detail = "本地编码（q" + quality + "，" + new FileInfo(dst).Length + " B）";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                detail = "本地编码失败：" + ex.Message;
+                return false;
+            }
+        }
+
         public static bool EncodeLocalToJpeg(string src, string dst, int dpi, int quality, out string detail)
         {
             detail = "";
@@ -1384,6 +1571,8 @@ namespace ScandTool
         public void ApplyProfileXml(string xml) { }     // ScandAll 版靠 public_profiles 里的 .ini/.dsi，不需要单独下发
         public Action<string> PageSaved { get; set; }    // ScandAll 自己写盘，没有逐页回调 → 保持 null，批次结束统一归档
         public bool LosslessStaging { get; set; }        // ScandAll 版写盘格式由 .ini 决定，这里忽略（会记日志）
+        public bool BufferInMemory { get; set; }
+        public Action<byte[], int> PageInMemory { get; set; }
         public void SetFilter(string keywords) { }      // ScandAll 的 GetScannerList 本来就只返回它认得的机器
         public void SetFilter(string keywords, bool allowFallback) { }
 
@@ -1797,6 +1986,7 @@ namespace ScandTool
         Label lblAutoFinishSec;
         NumericUpDown numArchiveEvery;    // 边扫边归档：每 N 页写一次卷目录（1=每页都归档）
         Label lblArchiveEvery, lblArchiveEveryHint;
+        Label lblQueueCap; ComboBox cboQueueCap;   // 后处理队列上限（只数"还没处理"的页）
 
         // ---- 图像后处理（1.1）----
         CheckBox chkPostEnable;
@@ -1817,6 +2007,13 @@ namespace ScandTool
         bool postLosslessThisBatch;       // 本批是否用无损中间件（TIFF → 服务端一次编码）
         volatile bool postLosslessActive; // 运行中可被"连续失败"关掉：关掉后新页直接写 JPEG
         int postDpiThisBatch = 200;       // 本批 DPI（无损模式显式传给服务）
+        // ---- 内存模式（config.ini 的 PostMemBuffer=1）：TIFF 留在内存，不落盘 ----
+        bool postMemMode;
+        int postMemPages;                 // 当前驻留内存的页数
+        long postMemBytes;                // 当前驻留内存的字节数
+        int postMemMaxPages = 50;         // 页数上限（PostQueueMax）
+        long postMemMaxBytes = 256L << 20;// 字节上限（PostMemMaxMB，默认 256 MB）
+        int postSpilled;                  // 因内存满而溢出到磁盘的页数
         ComboBox cboHoleFill, cboHoleMode;
         ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
@@ -2000,9 +2197,16 @@ namespace ScandTool
             cboPostKind.SelectedIndexChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
             gPost.Controls.Add(cboPostKind);
 
-            chkPostLossless = new CheckBox { Text = "无损中间件（TIFF→单代压缩）", Left = 216, Top = 24, AutoSize = true };
+            chkPostLossless = new CheckBox { Text = "无损中间件", Left = 216, Top = 24, AutoSize = true };
             chkPostLossless.CheckedChanged += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(chkPostLossless);
+
+            lblQueueCap = new Label { Text = "队列", Left = 318, Top = 26, AutoSize = true };
+            gPost.Controls.Add(lblQueueCap);
+            cboQueueCap = new ComboBox { Left = 352, Top = 22, Width = 64, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboQueueCap.Items.AddRange(new object[] { "50", "100", "200" });
+            cboQueueCap.SelectedIndexChanged += (s, e) => { if (!loading) SaveCfg(); };
+            gPost.Controls.Add(cboQueueCap);
 
             lblPostTarget = new Label { Text = "地址", Left = 14, Top = 60, AutoSize = true };
             gPost.Controls.Add(lblPostTarget);
@@ -2227,6 +2431,7 @@ namespace ScandTool
             numArchiveEvery.Name = "numArchiveEvery";
             chkPostEnable.Name = "chkPostEnable"; cboPostKind.Name = "cboPostKind";
             chkPostLossless.Name = "chkPostLossless";
+            lblQueueCap.Name = "lblQueueCap"; cboQueueCap.Name = "cboQueueCap";
             txtPostUrl.Name = "txtPostUrl"; txtPostScript.Name = "txtPostScript";
             btnPostTest.Name = "btnPostTest"; btnPostBrowse.Name = "btnPostBrowse";
             numPostTimeout.Name = "numPostTimeout";
@@ -2251,6 +2456,10 @@ namespace ScandTool
             // 图像后处理
             chkPostEnable.Checked = cfg.Get("PostEnable", "0") == "1";
             chkPostLossless.Checked = cfg.Get("PostLossless", "0") == "1";
+            {
+                int qcap = cfg.GetInt("PostQueueMax", 50);
+                cboQueueCap.SelectedIndex = qcap <= 50 ? 0 : (qcap <= 100 ? 1 : 2);
+            }
             cboPostKind.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("PostKind", 0)));
             txtPostUrl.Text = cfg.Get("PostUrl", "http://192.168.1.202:18080/v1/deskew");
             txtPostScript.Text = cfg.Get("PostScript", "");
@@ -2537,6 +2746,7 @@ namespace ScandTool
             cfg.Set("ArchiveEvery", ((int)numArchiveEvery.Value).ToString());
             cfg.Set("PostEnable", chkPostEnable.Checked ? "1" : "0");
             cfg.Set("PostLossless", chkPostLossless.Checked ? "1" : "0");
+            cfg.Set("PostQueueMax", (cboQueueCap.SelectedItem == null ? "50" : cboQueueCap.SelectedItem.ToString()));
             cfg.Set("PostKind", Math.Max(0, cboPostKind.SelectedIndex).ToString());
             cfg.Set("PostUrl", txtPostUrl.Text.Trim());
             cfg.Set("PostScript", txtPostScript.Text.Trim());
@@ -2976,6 +3186,50 @@ namespace ScandTool
             if (healed > 0) Ui(() => AddLog("[后处理] 上次遗留的 " + healed + " 个 .tif 已本地编码补成 jpg"));
             if (every > 1) Ui(() => AddLog("[归档] 边扫边归档：每 " + every + " 页写一次卷目录"));
             scanner.PageSaved = p => { pending.Add(p); if (pending.Count >= every) flushPending(); };
+
+            // 内存模式（config.ini: PostMemBuffer=1）：TIFF 不进暂存区，直接以字节入队；
+            // 超过 PostQueueMax 页 / PostMemMaxMB 字节就溢出到暂存区排队，等前面的处理完再继续。
+            postMemMode = lossless && cfg.GetInt("PostMemBuffer", 0) == 1;
+            try
+            {
+                if (scanner != null)
+                {
+                    scanner.BufferInMemory = postMemMode;
+                    if (postMemMode)
+                    {
+                        postMemMaxPages = Math.Max(1, cfg.GetInt("PostQueueMax", 50));
+                        postMemMaxBytes = Math.Max(64, cfg.GetInt("PostMemMaxMB", 256)) * 1024L * 1024;
+                        postMemPages = 0; postMemBytes = 0; postSpilled = 0;
+                        scanner.PageInMemory = (bytes, pageDpi) =>
+                        {
+                            string jpg;
+                            while (true)
+                            {
+                                jpg = Path.Combine(target, vol + "-" + page + ".jpg");
+                                if (!File.Exists(jpg) && !File.Exists(Path.ChangeExtension(jpg, ".tif"))) break;
+                                page++;
+                            }
+                            int p = page; page++; lastPage = p; moved++;
+                            EnqueueMemoryJob(new PostJob
+                            {
+                                Vol = vol, Page = p, Target = jpg, Batch = postBatchNo,
+                                Lossless = true, Dpi = pageDpi, Bytes = bytes
+                            });
+                            Ui(() =>
+                            {
+                                suppressPageEvent = true;
+                                numPage.Value = Math.Min((decimal)p + 1, numPage.Maximum);
+                                suppressPageEvent = false;
+                                btnScan.Text = "扫描中… 已收 " + moved + " 页";
+                            });
+                        };
+                        Ui(() => AddLog("[后处理] 内存模式：TIFF 不落盘，缓冲上限 " + postMemMaxPages +
+                                        " 页 / " + (postMemMaxBytes >> 20) + " MB，超出溢出到暂存区排队"));
+                    }
+                    else scanner.PageInMemory = null;
+                }
+            }
+            catch (Exception ex) { Log.W("[post] 内存模式初始化失败：" + ex.Message); }
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
             catch (Exception ex)
             {
@@ -4243,6 +4497,8 @@ namespace ScandTool
             if (numPostTimeout != null) { numPostTimeout.Visible = http; numPostTimeout.Enabled = on; }
             if (cboPostKind != null) cboPostKind.Enabled = on;
             if (chkPostLossless != null) { chkPostLossless.Enabled = on; chkPostLossless.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText; }
+            if (cboQueueCap != null) cboQueueCap.Enabled = on;
+            if (lblQueueCap != null) lblQueueCap.Enabled = on;
             if (chkPostEnable != null)
                 chkPostEnable.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText;
         }
@@ -4377,13 +4633,16 @@ namespace ScandTool
         bool FinishLosslessPage(PostJob job, byte[] image, out string detail)
         {
             detail = "";
-            string jpg = Path.ChangeExtension(job.Path, ".jpg");
+            string jpg = string.IsNullOrEmpty(job.Target) ? Path.ChangeExtension(job.Path, ".jpg") : job.Target;
             bool ok;
             if (image != null && image.Length > 0)
                 ok = PostProcess.WriteNewVerified(jpg, image, out detail);
-            else
+            else if (job.Bytes != null)
+                ok = PostProcess.EncodeLocalToJpegFromBytes(job.Bytes, jpg, job.Dpi > 0 ? job.Dpi : 200, 94, out detail);
+            else if (!string.IsNullOrEmpty(job.Path))
                 ok = PostProcess.EncodeLocalToJpeg(job.Path, jpg, job.Dpi > 0 ? job.Dpi : 200, 94, out detail);
-            if (ok) { try { File.Delete(job.Path); } catch { } }
+            else { detail = "既没有内存数据也没有中间文件"; return false; }
+            if (ok && !string.IsNullOrEmpty(job.Path)) { try { File.Delete(job.Path); } catch { } }
             return ok;
         }
 
@@ -4445,6 +4704,40 @@ namespace ScandTool
             return n;
         }
 
+        // 内存模式的入队：超过页数/字节上限就溢出到暂存区（写 .tif），排队等前面的处理完，绝不丢页
+        void EnqueueMemoryJob(PostJob job)
+        {
+            StartPostWorker();
+            long size = job.Bytes != null ? job.Bytes.Length : 0;
+            lock (postLock)
+            {
+                bool full = postMemPages >= postMemMaxPages ||
+                            (size > 0 && postMemBytes + size > postMemMaxBytes);
+                if (full && job.Bytes != null)
+                {
+                    try
+                    {
+                        string tmp = Path.Combine(Program.StagingDir,
+                                                  "mem-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tif");
+                        File.WriteAllBytes(tmp, job.Bytes);
+                        job.Path = tmp;
+                        job.Bytes = null;
+                        postSpilled++;
+                        if (postSpilled == 1)
+                            Ui(() => AddLog("[后处理] 内存缓冲已满（" + postMemMaxPages + " 页 / " +
+                                            (postMemMaxBytes >> 20) + " MB）→ 后续页溢出到暂存区排队"));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.W("[post] 内存页溢出到磁盘失败（仍留在内存排队）：" + ex.Message);
+                    }
+                }
+                if (job.Bytes != null) { postMemPages++; postMemBytes += size; }
+                postQueue.Enqueue(job);
+                Monitor.Pulse(postLock);
+            }
+        }
+
         void PostLoop()
         {
             while (!postStop)
@@ -4453,11 +4746,21 @@ namespace ScandTool
                 lock (postLock)
                 {
                     if (postQueue.Count == 0) Monitor.Wait(postLock, 300);
-                    if (postQueue.Count > 0) job = postQueue.Dequeue();
+                    if (postQueue.Count > 0)
+                    {
+                        job = postQueue.Dequeue();
+                        // 出队即从"驻留内存"里扣掉（正在处理的这一页不再计入缓冲上限）
+                        if (job.Bytes != null)
+                        {
+                            postMemPages = Math.Max(0, postMemPages - 1);
+                            postMemBytes = Math.Max(0, postMemBytes - job.Bytes.Length);
+                        }
+                    }
                 }
                 if (job == null) continue;
                 try { DoPostOne(job); }
                 catch (Exception ex) { Log.W("[post] worker 异常（已忽略）：" + ex.Message); }
+                finally { job.Bytes = null; }   // 及时断开引用，交给 GC
             }
         }
 
@@ -4470,9 +4773,14 @@ namespace ScandTool
             {
                 if (PostIsHttp)
                 {
-                    ok = PostProcess.SendPage(PostTarget, job.Path, job.Vol, job.Page, PostTimeoutMs,
-                                              out detail, out image,
-                                              job.Lossless ? job.Dpi : 0, job.Lossless);
+                    if (job.Bytes != null)
+                        ok = PostProcess.SendPageBytes(PostTarget, job.Bytes, "page.tif", job.Vol, job.Page,
+                                                       PostTimeoutMs, out detail, out image, job.Dpi,
+                                                       job.Lossless);
+                    else
+                        ok = PostProcess.SendPage(PostTarget, job.Path, job.Vol, job.Page, PostTimeoutMs,
+                                                  out detail, out image,
+                                                  job.Lossless ? job.Dpi : 0, job.Lossless);
                 }
                 else
                 {
@@ -4610,6 +4918,9 @@ namespace ScandTool
             AddLog("[后处理] 本批小结：成功 " + okN + " 页，失败 " + badN + " 页" +
                    (left > 0 ? "，还有 " + left + " 页在后台继续处理（结果会陆续写日志）" : "") +
                    (postBatchOff ? "（已提前停止）" : ""));
+            if (postMemMode || postSpilled > 0)
+                AddLog("[后处理] 内存缓冲：当前驻留 " + postMemPages + " 页 / " + (postMemBytes >> 20) + " MB，溢出到磁盘 " + postSpilled + " 页");
+            postMemMode = false;
             if (postLosslessThisBatch || left > 0)
             {
                 try

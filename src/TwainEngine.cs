@@ -40,6 +40,8 @@ namespace ScandTool
         string profileXml;            // 待下发的 .dsi 内容（MaterializeProfile 给的）
         public Action<string> PageSaved { get; set; }   // 每页写完后的回调（边扫边归档用）
         public bool LosslessStaging { get; set; }        // true：暂存区存 TIFF（无损中间件），交给后处理一次编码
+        public bool BufferInMemory { get; set; }         // true：TIFF 直接留在内存里（不落盘），由后处理直接发出去
+        public Action<byte[], int> PageInMemory { get; set; }   // 内存模式：每页的 TIFF 字节 + DPI
 
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GlobalLock(IntPtr h);
@@ -398,6 +400,26 @@ namespace ScandTool
                     // 无损中间件：存 TIFF（LZW 压缩），交给后处理服务一次性编码成 JPEG。
                     // 这样最终那张 JPEG 只压一代（GDI+ 出 JPEG 会先抽成 4:2:0，服务端再 444 也补不回来）。
                     var tif = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Tiff.Guid);
+                    if (BufferInMemory)
+                    {
+                        // 内存模式：编码到内存，不落盘（后处理直接发字节；失败时本地编码保底）
+                        byte[] bytes;
+                        using (var ms = new MemoryStream())
+                        {
+                            using (var epm = new EncoderParameters(1))
+                            {
+                                epm.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression,
+                                                                    (long)EncoderValue.CompressionLZW);
+                                bmp.Save(ms, tif, epm);
+                            }
+                            bytes = ms.ToArray();
+                        }
+                        int dpi = 200;
+                        try { dpi = (int)Math.Round(bmp.HorizontalResolution); } catch { }
+                        var cb = PageInMemory;
+                        if (cb != null) { try { cb(bytes, dpi); } catch (Exception ex) { Log.W("[twain] 内存页回调异常：" + ex.Message); } }
+                        return;
+                    }
                     using (var ep = new EncoderParameters(1))
                     {
                         ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression,
