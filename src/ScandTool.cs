@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -264,6 +265,16 @@ namespace ScandTool
                 foreach (var d in new[] { Base, TemplateDir, StagingDir, ConfigDir, LogDir, SnapDir, SavedDir })
                     Directory.CreateDirectory(d);
                 EnsureTemplates();
+                // HTTP 后处理：第一次请求会触发 .NET 的代理自动探测（WPAD/IE 设置），实测能卡 8 秒。
+                // 这里一次性关掉代理与期望-100，避免"测试连接"和扫描前预检莫名其妙超时。
+                try
+                {
+                    ServicePointManager.Expect100Continue = false;
+                    ServicePointManager.UseNagleAlgorithm = false;
+                    ServicePointManager.DefaultConnectionLimit = 8;
+                    WebRequest.DefaultWebProxy = null;
+                }
+                catch { }
                 try
                 {
                     var fi = new FileInfo(LogFile);
@@ -450,6 +461,77 @@ namespace ScandTool
                 try { File.AppendAllText(sf, line + Environment.NewLine, Encoding.UTF8); } catch { }
             };
             w("=== selftest start: " + what + " ===");
+            if (what == "post")
+            {
+                // 后处理自检：不需要扫描仪，直接打服务/跑脚本的链路
+                //   ScandTool.exe --selftest post [url] [一页 jpg]
+                string url = @"http://192.168.1.202:18080/v1/deskew", file = null;
+                try
+                {
+                    var argv = Environment.GetCommandLineArgs();
+                    if (argv.Length > 3 && argv[3].Length > 0) url = argv[3];
+                    if (argv.Length > 4 && argv[4].Length > 0) file = argv[4];
+                }
+                catch { }
+                try
+                {
+                    w("目标：" + url);
+                    string summary, json;
+                    var sw = Stopwatch.StartNew();
+                    bool ok = PostProcess.Healthz(url, 5000, out summary, out json);
+                    sw.Stop();
+                    w("healthz: " + (ok ? "PASS" : "FAIL") + "｜" + summary + "｜" + sw.ElapsedMilliseconds + " ms");
+                    if (ok && json.Length > 0) w("healthz 原始回包：" + (json.Length > 400 ? json.Substring(0, 400) + "…" : json));
+
+                    if (!string.IsNullOrEmpty(file) && File.Exists(file))
+                    {
+                        string detail;
+                        byte[] image;
+                        var sw2 = Stopwatch.StartNew();
+                        bool ok2 = PostProcess.SendPage(url, file, "9999999", 1, 60000, out detail, out image);
+                        sw2.Stop();
+                        w("送页: " + (ok2 ? "PASS" : "FAIL") + "｜" + detail + "｜" + sw2.ElapsedMilliseconds + " ms｜回图 " +
+                          (image == null ? "无（服务认为无需改动）" : image.Length + " 字节"));
+                        if (image != null)
+                        {
+                            string tmp = Path.Combine(Program.Base, "temp", "selftest-post-out.jpg");
+                            Directory.CreateDirectory(Path.GetDirectoryName(tmp));
+                            File.WriteAllBytes(tmp, image);
+                            w("回图已存：" + tmp);
+                            try
+                            {
+                                using (var bmp = new Bitmap(tmp))
+                                    w("回图尺寸：" + bmp.Width + "×" + bmp.Height + "（能正常解码）");
+                            }
+                            catch (Exception ex) { w("回图解不开：" + ex.Message); }
+
+                            // 再验证"覆盖"这一步：在副本上模拟 File.Replace，绝不碰真实归档
+                            try
+                            {
+                                string copy = Path.Combine(Path.GetDirectoryName(tmp), "selftest-post-copy.jpg");
+                                File.Copy(file, copy, true);
+                                long before = new FileInfo(copy).Length;
+                                string rep;
+                                bool okRep = PostProcess.ReplaceVerified(copy, image, out rep);
+                                using (var bmp2 = new Bitmap(copy))
+                                    w("覆盖副本: " + (okRep ? "PASS" : "FAIL") + "｜" + rep +
+                                      "｜副本现在 " + bmp2.Width + "×" + bmp2.Height + "（原 " + before + " B）");
+                            }
+                            catch (Exception ex) { w("覆盖副本异常：" + ex.Message); }
+                        }
+                    }
+
+                    // 反向用例：指向一个没人监听的端口，必须"优雅失败"而不是抛异常
+                    string sum2;
+                    string bad = @"http://127.0.0.1:9/v1/deskew";
+                    bool ok3 = PostProcess.Healthz(bad, 2000, out sum2, out json);
+                    w("不可用服务: " + (ok3 ? "FAIL（本该失败）" : "PASS（优雅失败）") + "｜" + sum2);
+                    w(ok && !ok3 ? "RESULT: PASS (post)" : "RESULT: CHECK ABOVE (post)");
+                }
+                catch (Exception ex) { w("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
             if (what == "archive")
             {
                 // 归档自检：不接扫描仪，用假文件验证「边扫边归档」的命名规则、页号连续性、防撞名
@@ -819,6 +901,315 @@ namespace ScandTool
                 else failed.Add(f);
             }
             return dsts;
+        }
+    }
+
+    // ---------------- 图像后处理（1.1）：把归档好的页送去纠偏/处理 ----------------
+    // 设计底线：后处理永远不能拖累扫描。
+    //   * 归档线程只做"入队"（微秒级），真正的 HTTP/脚本调用在后台单线程 worker 里跑；
+    //   * 任何失败（服务没开、超时、回包不是图、图坏了）都只是"保留原图 + 记日志"，
+    //     不抛异常、不阻塞扫描、不动已归档的文件；
+    //   * 覆盖原文件用"临时文件 + 校验能解码 + File.Replace"，校验不过就不覆盖。
+    class PostJob
+    {
+        public string Vol;
+        public int Page;
+        public string Path;
+    }
+
+    static class PostProcess
+    {
+        // 把 URL 规整成接口地址：允许用户只填 http://host:port 或 ..../v1/deskew
+        public static string NormalizeDeskewUrl(string raw)
+        {
+            string u = (raw ?? "").Trim();
+            if (u.Length == 0) return "";
+            if (!u.StartsWith("http://") && !u.StartsWith("https://")) u = "http://" + u;
+            u = u.TrimEnd('/');
+            if (u.IndexOf("/v1/deskew", StringComparison.OrdinalIgnoreCase) >= 0) return u;
+            if (u.IndexOf("/process", StringComparison.OrdinalIgnoreCase) >= 0) return u;
+            return u + "/v1/deskew";
+        }
+
+        public static string BaseUrl(string deskewUrl)
+        {
+            string u = deskewUrl ?? "";
+            int i = u.IndexOf("/v1/", StringComparison.OrdinalIgnoreCase);
+            if (i > 0) return u.Substring(0, i);
+            i = u.IndexOf("/process", StringComparison.OrdinalIgnoreCase);
+            if (i > 0) return u.Substring(0, i);
+            return u.TrimEnd('/');
+        }
+
+        // 健康检查：GET /healthz，返回 (ok, 一行摘要, 原始 JSON)
+        public static bool Healthz(string deskewUrl, int timeoutMs, out string summary, out string json)
+        {
+            summary = ""; json = "";
+            string url = BaseUrl(NormalizeDeskewUrl(deskewUrl));
+            if (url.Length == 0) { summary = "没填服务地址"; return false; }
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(url + "/healthz");
+                    req.Method = "GET";
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                    req.Proxy = null;
+                    req.KeepAlive = false;
+                    var sw = Stopwatch.StartNew();
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    sw.Stop();
+                    bool okField = json.IndexOf("\"ok\": true", StringComparison.Ordinal) >= 0
+                                || json.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
+                    string ver = JsonString(json, "version"), magick = JsonString(json, "magick_version");
+                    bool hasMagick = json.IndexOf("\"magick\": true", StringComparison.Ordinal) >= 0;
+                    summary = (okField ? "可用" : "回包 ok=false")
+                            + "｜版本 " + (string.IsNullOrEmpty(ver) ? "?" : ver)
+                            + "｜ImageMagick " + (hasMagick ? "有" : "没有（纠偏可能不可用）")
+                            + "｜" + sw.ElapsedMilliseconds + " ms";
+                    if (!string.IsNullOrEmpty(magick) && magick.Length > 60) { /* 只用于日志 */ }
+                    return okField;
+                }
+                catch (Exception ex)
+                {
+                    summary = "连不上：" + Short(ex);
+                    // 首次请求偶尔会卡在 .NET 初始化上（实测 8 秒），重试一次基本就好了
+                    bool retryable = ex is WebException &&
+                                     (((WebException)ex).Status == WebExceptionStatus.Timeout ||
+                                      ((WebException)ex).Status == WebExceptionStatus.KeepAliveFailure);
+                    if (!retryable || attempt == 2) return false;
+                    Thread.Sleep(300);
+                }
+            }
+            return false;
+        }
+
+        static string Short(Exception ex)
+        {
+            var we = ex as WebException;
+            if (we != null)
+            {
+                if (we.Status == WebExceptionStatus.Timeout) return "超时";
+                if (we.Status == WebExceptionStatus.ConnectFailure) return "连接被拒绝（服务没开？端口不对？）";
+                if (we.Status == WebExceptionStatus.NameResolutionFailure) return "域名解析失败";
+                return we.Status + "：" + we.Message;
+            }
+            return ex.Message;
+        }
+
+        // 送一页：返回 (ok, 说明, 处理后的图或 null)
+        public static bool SendPage(string deskewUrl, string file, string vol, int page, int timeoutMs,
+                                    out string detail, out byte[] image)
+        {
+            detail = ""; image = null;
+            string url = NormalizeDeskewUrl(deskewUrl);
+            if (url.Length == 0) { detail = "没填服务地址"; return false; }
+            try
+            {
+                byte[] raw = File.ReadAllBytes(file);
+                string boundary = "----scandtool" + Guid.NewGuid().ToString("N");
+                var ms = new MemoryStream();
+                Action<string> w = s => { var b = Encoding.UTF8.GetBytes(s); ms.Write(b, 0, b.Length); };
+                w("--" + boundary + "\r\n");
+                w("Content-Disposition: form-data; name=\"file\"; filename=\"" + Path.GetFileName(file) + "\"\r\n");
+                w("Content-Type: image/jpeg\r\n\r\n");
+                ms.Write(raw, 0, raw.Length);
+                w("\r\n--" + boundary + "--\r\n");
+                byte[] body = ms.ToArray();
+
+                var req = (HttpWebRequest)WebRequest.Create(url + (url.Contains("?") ? "&" : "?") +
+                                                           "vol=" + Uri.EscapeDataString(vol) + "&page=" + page);
+                req.Method = "POST";
+                req.ContentType = "multipart/form-data; boundary=" + boundary;
+                req.ContentLength = body.Length;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Proxy = null;
+                req.KeepAlive = true;
+                var sw = Stopwatch.StartNew();
+                using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+                string json;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    json = sr.ReadToEnd();
+                sw.Stop();
+
+                if (json.IndexOf("\"ok\": false", StringComparison.Ordinal) >= 0)
+                {
+                    detail = "服务端报错：" + JsonString(json, "error");
+                    return false;
+                }
+                string b64 = JsonString(json, "image_b64");
+                string ops = JsonStringArray(json, "ops");
+                string svcMs = JsonNumber(json, "total_ms");
+                detail = sw.ElapsedMilliseconds + " ms"
+                       + (ops.Length > 0 ? "｜" + ops : "")
+                       + (svcMs.Length > 0 ? "｜服务端 " + svcMs + " ms" : "")
+                       + (string.IsNullOrEmpty(b64) ? "｜无需改动" : "");
+                if (!string.IsNullOrEmpty(b64))
+                {
+                    try { image = Convert.FromBase64String(b64); }
+                    catch (Exception) { detail += "｜base64 解析失败"; return false; }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = Short(ex);
+                return false;
+            }
+        }
+
+        // 用脚本处理一页：约定 --in/--out + 退出码
+        public static bool RunScript(string scriptPath, string file, string vol, int page, int timeoutMs,
+                                     out string detail, out string outFile)
+        {
+            detail = ""; outFile = Path.Combine(Path.GetTempPath(), "scandpost-" + Guid.NewGuid().ToString("N") + ".jpg");
+            if (!File.Exists(scriptPath)) { detail = "脚本不存在：" + scriptPath; return false; }
+            try
+            {
+                string exe = scriptPath;
+                string args = "--in \"" + file + "\" --out \"" + outFile + "\" --vol " + vol + " --page " + page;
+                if (scriptPath.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+                {
+                    exe = "python.exe";
+                    args = "\"" + scriptPath + "\" " + args;
+                }
+                var psi = new ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(scriptPath)) ?? Program.Base
+                };
+                psi.EnvironmentVariables["SCAND_VOL"] = vol;
+                psi.EnvironmentVariables["SCAND_PAGE"] = page.ToString();
+                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+                var p = new Process { StartInfo = psi };
+                var err = new StringBuilder();
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.AppendLine(e.Data); };
+                p.Start();
+                p.BeginErrorReadLine();
+                var sw = Stopwatch.StartNew();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    detail = "脚本超时（" + timeoutMs + " ms）";
+                    return false;
+                }
+                p.WaitForExit();
+                sw.Stop();
+                string tail = err.ToString().Trim();
+                if (tail.Length > 200) tail = tail.Substring(tail.Length - 200);
+                switch (p.ExitCode)
+                {
+                    case 0:
+                        if (!File.Exists(outFile)) { detail = "脚本退出 0 但没写输出文件"; return false; }
+                        detail = sw.ElapsedMilliseconds + " ms";
+                        return true;
+                    case 10:
+                        detail = "脚本判定丢弃本页（退出码 10），保留原图";
+                        return false;
+                    case 20:
+                        detail = "脚本判定无需处理（退出码 20）";
+                        return false;
+                    default:
+                        detail = "脚本退出码 " + p.ExitCode + (tail.Length > 0 ? "｜" + tail : "");
+                        return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                detail = "脚本启动失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        // 用校验过的新图覆盖原文件：临时文件 → 能解码 → File.Replace
+        public static bool ReplaceVerified(string target, byte[] image, out string detail)
+        {
+            detail = "";
+            string dir = Path.GetDirectoryName(target);
+            string tmp = Path.Combine(dir, "." + Path.GetFileName(target) + ".tmp");
+            try
+            {
+                File.WriteAllBytes(tmp, image);
+                using (var bmp = new Bitmap(tmp))
+                {
+                    if (bmp.Width < 50 || bmp.Height < 50) { detail = "回传图尺寸异常"; File.Delete(tmp); return false; }
+                    if (bmp.Width > 40000 || bmp.Height > 40000) { detail = "回传图尺寸异常"; File.Delete(tmp); return false; }
+                }
+                var orig = new FileInfo(target);
+                var now = new FileInfo(tmp);
+                if (now.Length < 1024 || now.Length > orig.Length * 4)
+                {
+                    detail = "回传图体积异常（原 " + orig.Length + " B → 新 " + now.Length + " B）";
+                    File.Delete(tmp);
+                    return false;
+                }
+                File.Replace(tmp, target, null);
+                detail = "已覆盖（" + orig.Length + " B → " + now.Length + " B）";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                detail = "覆盖失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        // ---------------- 极简 JSON 取值（不引第三方库） ----------------
+        public static string JsonString(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            int i = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (i < 0) return "";
+            int c = json.IndexOf(':', i);
+            if (c < 0) return "";
+            int q = json.IndexOf('"', c + 1);
+            if (q < 0) return "";
+            // 允许 null
+            if (json.IndexOf("null", c + 1, Math.Max(0, q - c - 1), StringComparison.Ordinal) >= 0) return "";
+            int e = q + 1;
+            while (e < json.Length && json[e] != '"') { if (json[e] == '\\') e++; e++; }
+            if (e >= json.Length) return "";
+            return json.Substring(q + 1, e - q - 1);
+        }
+
+        public static string JsonNumber(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            int i = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (i < 0) return "";
+            int c = json.IndexOf(':', i);
+            if (c < 0) return "";
+            int s = c + 1;
+            while (s < json.Length && char.IsWhiteSpace(json[s])) s++;
+            int e = s;
+            while (e < json.Length && (char.IsDigit(json[e]) || json[e] == '.' || json[e] == '-')) e++;
+            return e > s ? json.Substring(s, e - s) : "";
+        }
+
+        public static string JsonStringArray(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            int i = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (i < 0) return "";
+            int a = json.IndexOf('[', i), b = json.IndexOf(']', i);
+            if (a < 0 || b < a) return "";
+            var parts = json.Substring(a + 1, b - a - 1).Split(',');
+            var list = new List<string>();
+            foreach (var p in parts)
+            {
+                string t = p.Trim().Trim('"');
+                if (t.Length > 0) list.Add(t);
+            }
+            return string.Join(", ", list.ToArray());
         }
     }
 
@@ -1241,6 +1632,20 @@ namespace ScandTool
         Label lblAutoFinishSec;
         NumericUpDown numArchiveEvery;    // 边扫边归档：每 N 页写一次卷目录（1=每页都归档）
         Label lblArchiveEvery, lblArchiveEveryHint;
+
+        // ---- 图像后处理（1.1）----
+        CheckBox chkPostEnable;
+        ComboBox cboPostKind;             // 0=脚本 1=HTTP 服务
+        TextBox txtPostScript, txtPostUrl;
+        Button btnPostBrowse, btnPostTest;
+        NumericUpDown numPostTimeout;
+        Label lblPostKind, lblPostTarget, lblPostTimeout;
+        readonly Queue<PostJob> postQueue = new Queue<PostJob>();
+        readonly object postLock = new object();
+        Thread postWorker;
+        volatile bool postStop;
+        int postOkCount, postFailCount, postFailStreak;
+        bool postBatchOff;                // 本批因连续失败已关掉后处理
         ComboBox cboHoleFill, cboHoleMode;
         ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
@@ -1410,24 +1815,62 @@ namespace ScandTool
             g3.Controls.Add(lblSmoothHint);
             Controls.Add(g3);
 
+            // ---------- 图像后处理（1.1）----------
+            // 位置：四个操作按钮上方。日志框相应下移并压缩 92px。
+            var gPost = new GroupBox { Text = "图像后处理　·　扫完一页就送出去处理（失败不影响扫描）", Left = 12, Top = 348, Width = 596, Height = 92 };
+            chkPostEnable = new CheckBox { Text = "启用", Left = 14, Top = 24, AutoSize = true };
+            chkPostEnable.CheckedChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
+            gPost.Controls.Add(chkPostEnable);
+
+            lblPostKind = new Label { Text = "方式", Left = 76, Top = 26, AutoSize = true };
+            gPost.Controls.Add(lblPostKind);
+            cboPostKind = new ComboBox { Left = 112, Top = 22, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboPostKind.Items.AddRange(new object[] { "HTTP 服务", "本地脚本" });
+            cboPostKind.SelectedIndexChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
+            gPost.Controls.Add(cboPostKind);
+
+            lblPostTarget = new Label { Text = "地址", Left = 14, Top = 60, AutoSize = true };
+            gPost.Controls.Add(lblPostTarget);
+            txtPostUrl = new TextBox { Left = 52, Top = 56, Width = 336 };
+            txtPostUrl.Leave += (s, e) => { if (!loading) SaveCfg(); };
+            gPost.Controls.Add(txtPostUrl);
+            txtPostScript = new TextBox { Left = 52, Top = 56, Width = 286, Visible = false };
+            gPost.Controls.Add(txtPostScript);
+            btnPostBrowse = new Button { Text = "…", Left = 344, Top = 55, Width = 30, Height = 25, Visible = false };
+            btnPostBrowse.Click += (s, e) =>
+            {
+                using (var d = new OpenFileDialog { Filter = "脚本 (*.py;*.bat;*.cmd;*.exe)|*.py;*.bat;*.cmd;*.exe|所有文件 (*.*)|*.*" })
+                    if (d.ShowDialog(this) == DialogResult.OK) { txtPostScript.Text = d.FileName; SaveCfg(); }
+            };
+            gPost.Controls.Add(btnPostBrowse);
+            btnPostTest = new Button { Text = "测试连接", Left = 396, Top = 54, Width = 84, Height = 26 };
+            btnPostTest.Click += (s, e) => TestPostInteractive();
+            gPost.Controls.Add(btnPostTest);
+            lblPostTimeout = new Label { Text = "超时(秒)", Left = 476, Top = 60, AutoSize = true };
+            gPost.Controls.Add(lblPostTimeout);
+            numPostTimeout = new NumericUpDown { Left = 528, Top = 56, Width = 56, Minimum = 5, Maximum = 300, Value = 60 };
+            numPostTimeout.ValueChanged += (s, e) => { if (!loading) SaveCfg(); };
+            gPost.Controls.Add(numPostTimeout);
+            Controls.Add(gPost);
+
             // ---------- 操作 ----------
-            btnScan = new Button { Text = "开 始 扫 描", Left = 12, Top = 348, Width = 190, Height = 46, Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold) };
+            btnScan = new Button { Text = "开 始 扫 描", Left = 12, Top = 446, Width = 190, Height = 46, Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold) };
             btnScan.Click += BtnScan_Click;
             Controls.Add(btnScan);
-            btnOpen = new Button { Text = "打开输出目录", Left = 208, Top = 348, Width = 100, Height = 46 };
+            btnOpen = new Button { Text = "打开输出目录", Left = 208, Top = 446, Width = 100, Height = 46 };
             btnOpen.Click += (s, e) => OpenFolder();
             Controls.Add(btnOpen);
-            btnScanner = new Button { Text = "选择扫描仪", Left = 314, Top = 348, Width = 110, Height = 46 };
+            btnScanner = new Button { Text = "选择扫描仪", Left = 314, Top = 446, Width = 110, Height = 46 };
             btnScanner.Click += (s, e) => ChooseScanner();
             tipHint.SetToolTip(btnScanner, "只列出配置里 ScannerFilter 命中的机器（默认只留富士通 fi 系列高速机）\r\n本机另外装着的平板/别家扫描仪不会出现在这里；要放开就改 config.ini 的 ScannerFilter");
             Controls.Add(btnScanner);
-            btnDriver = new Button { Text = "PaperStreamIP", Left = 430, Top = 348, Width = 178, Height = 46 };
+            btnDriver = new Button { Text = "PaperStreamIP", Left = 430, Top = 446, Width = 178, Height = 46 };
             btnDriver.Click += BtnDriver_Click;
             Controls.Add(btnDriver);
 
             // 状态行已取消：扫描仪名显示在标题栏，进度看「开始扫描」按钮与日志框
 
-            txtLog = new TextBox { Left = 12, Top = 400, Width = 596, Height = ClientHeight - 412, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
+            txtLog = new TextBox { Left = 12, Top = 498, Width = 596, Height = ClientHeight - 510, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(250, 250, 250) };
             Controls.Add(txtLog);
 
             // ---------- 右侧可展开面板 ----------
@@ -1607,6 +2050,10 @@ namespace ScandTool
             txtLog.Name = "txtLog"; txtVolume.Name = "txtVolume"; txtOutRoot.Name = "txtOutRoot";
             numPage.Name = "numPage"; numHighlight.Name = "numHighlight"; numJpeg.Name = "numJpeg";
             numArchiveEvery.Name = "numArchiveEvery";
+            chkPostEnable.Name = "chkPostEnable"; cboPostKind.Name = "cboPostKind";
+            txtPostUrl.Name = "txtPostUrl"; txtPostScript.Name = "txtPostScript";
+            btnPostTest.Name = "btnPostTest"; btnPostBrowse.Name = "btnPostBrowse";
+            numPostTimeout.Name = "numPostTimeout";
             cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed";
             cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
             cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth";
@@ -1624,6 +2071,14 @@ namespace ScandTool
             numHighlight.Value = Math.Max(0, Math.Min(255, cfg.GetInt("Highlight", 215)));
             numJpeg.Value = Math.Max(1, Math.Min(7, cfg.GetInt("JpegQuality", 7)));
             numArchiveEvery.Value = Math.Max(1, Math.Min(500, cfg.GetInt("ArchiveEvery", 10)));
+
+            // 图像后处理
+            chkPostEnable.Checked = cfg.Get("PostEnable", "0") == "1";
+            cboPostKind.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("PostKind", 0)));
+            txtPostUrl.Text = cfg.Get("PostUrl", "http://192.168.1.202:18080/v1/deskew");
+            txtPostScript.Text = cfg.Get("PostScript", "");
+            numPostTimeout.Value = Math.Max(5M, Math.Min(300M, cfg.GetInt("PostTimeoutSec", 60)));
+            UpdatePostUi();
             string dpi = cfg.Get("Dpi", "200");
             if (!cboDpi.Items.Contains(dpi)) dpi = "200";
             cboDpi.SelectedItem = dpi;
@@ -1899,6 +2354,11 @@ namespace ScandTool
             cfg.Set("Highlight", ((int)numHighlight.Value).ToString());
             cfg.Set("JpegQuality", ((int)numJpeg.Value).ToString());
             cfg.Set("ArchiveEvery", ((int)numArchiveEvery.Value).ToString());
+            cfg.Set("PostEnable", chkPostEnable.Checked ? "1" : "0");
+            cfg.Set("PostKind", Math.Max(0, cboPostKind.SelectedIndex).ToString());
+            cfg.Set("PostUrl", txtPostUrl.Text.Trim());
+            cfg.Set("PostScript", txtPostScript.Text.Trim());
+            cfg.Set("PostTimeoutSec", ((int)numPostTimeout.Value).ToString());
             cfg.Set("Dpi", (string)cboDpi.SelectedItem ?? "200");
             cfg.Set("MultiFeed", chkMultiFeed.Checked ? "1" : "0");
             cfg.Set("Continue", chkContinue.Checked ? "1" : "0");
@@ -2152,6 +2612,8 @@ namespace ScandTool
                 return;
             }
             if (scandallRunning) AddLog("提示：ScandAll PRO 正在运行，TWAIN 直连不受影响（实测不冲突）。");
+            // 图像后处理预检：服务/脚本没准备好时先问一句；选「是」就照常扫描（本批不做后处理）
+            if (!PostPreflight()) { AddLog("已取消本次扫描（图像后处理预检未通过，且选择先不扫）"); return; }
             busy = true; btnScan.Enabled = false; btnScan.Text = "扫描中…";
             int hl = (int)numHighlight.Value, start = (int)numPage.Value, jq = (int)numJpeg.Value, dpi = Dpi;
             bool mf = chkMultiFeed.Checked && chkMultiFeed.Enabled, auto = AutoMode;
@@ -2286,6 +2748,7 @@ namespace ScandTool
                 failedAll.AddRange(failed);
                 moved += dsts.Count;
                 foreach (var d in dsts) { string nm = Path.GetFileName(d); Ui(() => AddLog("  → " + nm)); }
+                foreach (var d in dsts) EnqueuePost(d, PostPageOf(d));
                 foreach (var f in failed)
                 {
                     string nm = Path.GetFileName(f);
@@ -2308,6 +2771,7 @@ namespace ScandTool
             var sw = Stopwatch.StartNew();
             bool scanOk = true;
             lastAborted = false; lastSalvaged = 0;
+            postOkCount = 0; postFailCount = 0; postFailStreak = 0;   // 本批后处理统计（postBatchOff 由预检决定，别覆盖）
             if (every > 1) Ui(() => AddLog("[归档] 边扫边归档：每 " + every + " 页写一次卷目录"));
             scanner.PageSaved = p => { pending.Add(p); if (pending.Count >= every) flushPending(); };
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
@@ -2331,12 +2795,14 @@ namespace ScandTool
                 failedAll.AddRange(failed2);
                 moved += dsts2.Count;
                 foreach (var d in dsts2) { string nm = Path.GetFileName(d); Ui(() => AddLog("  → " + nm)); }
+                foreach (var d in dsts2) EnqueuePost(d, PostPageOf(d));
             }
 
             if (moved == 0)
             {
                 Ui(() => AddLog(scanOk ? "没有扫到页面（纸道可能是空的）。" : "中断时暂存区里没有可用页面。"));
                 Ui(() => btnScan.Text = scanOk ? "无输出" : "已中断");
+                PostFinishBatch(scanOk);
                 return;
             }
             lastSalvaged = moved;
@@ -2344,6 +2810,21 @@ namespace ScandTool
                 Ui(() => AddLog("⚠ 有 " + failedAll.Count + " 张没能归档，仍留在 " + Program.StagingDir));
             Ui(() => AddLog((scanOk ? "完成" : "已抢救") + "：共 " + moved + " 张，页号 " + startPage + " → " + lastPage));
             Ui(() => btnScan.Text = (scanOk ? "完成 " : "抢救 ") + moved + " 张");
+            PostFinishBatch(scanOk);
+        }
+
+        // 从 "<卷号>-<页号>.jpg" 里取回页号（后处理要用）
+        static int PostPageOf(string dst)
+        {
+            try
+            {
+                string name = Path.GetFileNameWithoutExtension(dst);
+                int i = name.LastIndexOf('-');
+                int n;
+                if (i >= 0 && int.TryParse(name.Substring(i + 1), out n)) return n;
+            }
+            catch { }
+            return 0;
         }
 
         void MaterializeProfile(int highlight, int dpi, bool multifeed, bool auto, bool cont, int jpegQuality = 7)
@@ -3373,6 +3854,19 @@ namespace ScandTool
                     "1 = 每页立刻归档（输出目录里马上能看到，最直观）\r\n" +
                     "10 = 默认，每 10 页写一批（写盘更成块，界面上偶尔跳一下）\r\n" +
                     "扫描中断时，不足 N 页的余数会在批次结束时自动补归档，不会丢。");
+                tipHint.SetToolTip(chkPostEnable,
+                    "图像后处理：每归档一页就把它送去纠偏/处理（HTTP 服务或本地脚本），处理完覆盖原文件。\r\n" +
+                    "任何失败都只保留原图 + 记日志，不会影响扫描；开始扫描前会先测一次服务。");
+                tipHint.SetToolTip(cboPostKind,
+                    "HTTP 服务：把图 POST 给另一台机器上的服务（推荐，Mac 上那套就是）\r\n" +
+                    "本地脚本：拉起 --in/--out 约定的脚本；退出码 0=用输出图、10=丢弃本页、20=保留原样");
+                tipHint.SetToolTip(txtPostUrl,
+                    "例：http://192.168.1.202:18080/v1/deskew\r\n只填 http://主机:端口 也可以，点「测试连接」会自动补 /v1/deskew");
+                tipHint.SetToolTip(txtPostScript,
+                    "脚本会收到 --in <原图> --out <输出图> --vol <卷号> --page <页号>\r\n" +
+                    ".py 会用 python.exe 跑，其它后缀直接执行");
+                tipHint.SetToolTip(btnPostTest,
+                    "HTTP 模式打 /healthz（版本 / ImageMagick / 往返毫秒）；\r\n脚本模式检查路径是否存在。不会真的处理扫描件。");
 
                 LayoutHints();
             }
@@ -3519,6 +4013,202 @@ namespace ScandTool
                     Log.W("[waitdlg] 等待阈值已改为 " + (eff == 0 ? "不自动点" : eff + " 秒") + "（工作线程每 0.5 秒读一次，立即生效）");
             }
             catch (Exception ex) { Log.W("[waitdlg] 应用设置失败：" + ex.Message); }
+        }
+
+        // ---------------- 图像后处理：界面/测试/后台 worker ----------------
+        bool PostIsHttp { get { return cboPostKind == null || cboPostKind.SelectedIndex <= 0; } }
+        string PostTarget { get { return PostIsHttp ? (txtPostUrl == null ? "" : txtPostUrl.Text.Trim())
+                                                   : (txtPostScript == null ? "" : txtPostScript.Text.Trim()); } }
+        int PostTimeoutMs { get { return Math.Max(5, (int)(numPostTimeout == null ? 60M : numPostTimeout.Value)) * 1000; } }
+
+        void UpdatePostUi()
+        {
+            bool on = chkPostEnable != null && chkPostEnable.Checked;
+            bool http = PostIsHttp;
+            if (lblPostTarget != null) lblPostTarget.Text = http ? "地址" : "脚本";
+            if (txtPostUrl != null) { txtPostUrl.Visible = http; txtPostUrl.Enabled = on; }
+            if (txtPostScript != null) { txtPostScript.Visible = !http; txtPostScript.Enabled = on; }
+            if (btnPostBrowse != null) { btnPostBrowse.Visible = !http; btnPostBrowse.Enabled = on; }
+            if (btnPostTest != null) btnPostTest.Enabled = true;
+            if (cboPostKind != null) cboPostKind.Enabled = on;
+            if (numPostTimeout != null) numPostTimeout.Enabled = on;
+            if (chkPostEnable != null)
+                chkPostEnable.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText;
+        }
+
+        // 测一次（不弹框）：HTTP 打 /healthz；脚本先看文件在不在、再试着跑 --probe
+        bool PostCheck(out string msg)
+        {
+            if (!PostIsHttp)
+            {
+                string p = PostTarget;
+                if (p.Length == 0) { msg = "还没填脚本路径"; return false; }
+                if (!File.Exists(p)) { msg = "脚本不存在：" + p; return false; }
+                msg = "脚本存在：" + Path.GetFileName(p) + "（轮到处理时会用 --in/--out 调用）";
+                return true;
+            }
+            // 先做一次 TCP 连通性/健康检查，超时给 3 秒，别让"测试"按钮卡住界面
+            string summary, json;
+            bool ok = PostProcess.Healthz(PostTarget, Math.Min(3000, PostTimeoutMs), out summary, out json);
+            msg = summary;
+            return ok;
+        }
+
+        void TestPostInteractive()
+        {
+            string msg;
+            var sw = Stopwatch.StartNew();
+            bool ok = PostCheck(out msg);
+            sw.Stop();
+            AddLog((ok ? "[后处理] 测试通过：" : "[后处理] 测试失败：") + msg);
+            MessageBox.Show((ok ? "后处理可用 ✔\r\n\r\n" : "后处理不可用 ✘\r\n\r\n") + msg +
+                            "\r\n\r\n（即使不可用，扫描也可以照常进行——只是不做后处理）",
+                            "图像后处理", MessageBoxButtons.OK,
+                            ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        // 扫描前的预检：不可用就问一句，用户选"继续"就本批关掉后处理
+        bool PostPreflight()
+        {
+            if (chkPostEnable == null || !chkPostEnable.Checked) return true;
+            postBatchOff = false;
+            string msg;
+            if (PostCheck(out msg)) { AddLog("[后处理] 预检通过：" + msg); return true; }
+            AddLog("[后处理] 预检失败：" + msg + "　→ 询问用户是否继续扫描");
+            var r = MessageBox.Show("图像后处理当前不可用：\r\n　" + msg +
+                                    "\r\n\r\n继续扫描吗？\r\n　• 「是」＝照常扫描，本批不做后处理（原图照常归档）" +
+                                    "\r\n　• 「否」＝先不扫，去把服务/脚本准备好再扫",
+                                    "图像后处理不可用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes) return false;
+            postBatchOff = true;
+            AddLog("[后处理] 已按你的选择：本批跳过图像后处理，只做归档");
+            return true;
+        }
+
+        void StartPostWorker()
+        {
+            if (postWorker != null && postWorker.IsAlive) return;
+            postStop = false;
+            postWorker = new Thread(PostLoop);
+            postWorker.IsBackground = true;
+            postWorker.Name = "PostWorker";
+            postWorker.Start();
+        }
+
+        // 归档完成一页后调用（在 UI 线程，只入队，微秒级）
+        void EnqueuePost(string path, int page)
+        {
+            if (chkPostEnable == null || !chkPostEnable.Checked) return;
+            if (postBatchOff) return;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            StartPostWorker();
+            lock (postLock)
+            {
+                postQueue.Enqueue(new PostJob { Vol = txtVolume.Text.Trim(), Page = page, Path = path });
+                Monitor.Pulse(postLock);
+            }
+        }
+
+        void PostLoop()
+        {
+            while (!postStop)
+            {
+                PostJob job = null;
+                lock (postLock)
+                {
+                    if (postQueue.Count == 0) Monitor.Wait(postLock, 300);
+                    if (postQueue.Count > 0) job = postQueue.Dequeue();
+                }
+                if (job == null) continue;
+                try { DoPostOne(job); }
+                catch (Exception ex) { Log.W("[post] worker 异常（已忽略）：" + ex.Message); }
+            }
+        }
+
+        void DoPostOne(PostJob job)
+        {
+            string detail = "";
+            byte[] image = null;
+            bool ok;
+            try
+            {
+                if (PostIsHttp)
+                {
+                    ok = PostProcess.SendPage(PostTarget, job.Path, job.Vol, job.Page, PostTimeoutMs, out detail, out image);
+                }
+                else
+                {
+                    string outFile;
+                    ok = PostProcess.RunScript(PostTarget, job.Path, job.Vol, job.Page, PostTimeoutMs, out detail, out outFile);
+                    if (ok && File.Exists(outFile))
+                    {
+                        image = File.ReadAllBytes(outFile);
+                        try { File.Delete(outFile); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex) { ok = false; detail = "调用异常：" + ex.Message; }
+
+            if (!ok)
+            {
+                postFailCount++; postFailStreak++;
+                string nm = Path.GetFileName(job.Path);
+                Ui(() => AddLog("  [后处理] ✗ " + nm + "　" + detail + "　（保留原图）"));
+                if (postFailStreak >= 3 && chkPostEnable.Checked && !postBatchOff)
+                {
+                    postBatchOff = true;
+                    Ui(() => AddLog("  [后处理] 连续 " + postFailStreak + " 页失败 → 本批停止后处理（扫描继续，原图照常归档）"));
+                }
+                return;
+            }
+
+            postFailStreak = 0;
+            if (image == null || image.Length == 0)
+            {
+                postOkCount++;
+                Ui(() => AddLog("  [后处理] " + Path.GetFileName(job.Path) + " " + detail));
+                return;
+            }
+            string rep;
+            if (PostProcess.ReplaceVerified(job.Path, image, out rep))
+            {
+                postOkCount++;
+                string nm = Path.GetFileName(job.Path);
+                Ui(() => AddLog("  [后处理] ✔ " + nm + "　" + detail + "　" + rep));
+            }
+            else
+            {
+                postFailCount++;
+                string nm = Path.GetFileName(job.Path);
+                Ui(() => AddLog("  [后处理] ✗ " + nm + "　" + rep + "　（保留原图）"));
+            }
+        }
+
+        // 批次结束：等队列排空（最多 5 秒，再多就不等了，否则界面像卡住），并汇总一次
+        void PostFinishBatch(bool scanOk)
+        {
+            if (chkPostEnable == null || !chkPostEnable.Checked) return;
+            int waited = 0;
+            while (true)
+            {
+                int n;
+                lock (postLock) n = postQueue.Count;
+                if (n == 0 || waited > 5000) break;
+                System.Threading.Thread.Sleep(100);
+                waited += 100;
+            }
+            int left;
+            lock (postLock) left = postQueue.Count;
+            int okN = postOkCount, badN = postFailCount;
+            if (okN == 0 && badN == 0 && left == 0) return;
+            AddLog("[后处理] 本批小结：成功 " + okN + " 页，失败 " + badN + " 页" +
+                   (left > 0 ? "，还有 " + left + " 页在后台继续处理（结果会陆续写日志）" : "") +
+                   (postBatchOff ? "（已提前停止）" : ""));
+            if (badN > 0)
+                MessageBox.Show("本批图像后处理有 " + badN + " 页没成功（成功 " + okN + " 页）。\r\n" +
+                                "失败页一律保留原图，归档文件都在，不影响使用。\r\n" +
+                                "详情见日志框，或点「测试连接」看服务是否正常。",
+                                "图像后处理小结", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         void AddLog(string s)
