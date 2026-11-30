@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -2026,6 +2026,7 @@ namespace ScandTool
 
         Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
         Label lblPaper; ComboBox cboPaper;          // 纸张大小：A3 / A4 / 长页（长页不做后处理）
+        Label lblVersion;                           // 右下角版本号
         Label lblDrop, lblSmooth, lblSmoothHint;
         Label lblHoleFill, lblHoleMode;
         Label lblSnap;
@@ -2434,6 +2435,24 @@ namespace ScandTool
             tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n隐藏=取消置顶并最小化（老板键），再按一次恢复\r\n\r\n改键位：点进输入框，直接按下要用的组合键（如 Ctrl+F1）即自动填入；\r\nEsc 恢复原值；右键可切「手动输入」自己敲键名。\r\n写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
             pnlAdv.Controls.Add(p6);
             Controls.Add(pnlAdv);
+
+            // ---------- 右下角版本号（方便一眼认出跑的是哪一版；窗口缩放/收起面板时自动跟着走） ----------
+            lblVersion = new Label
+            {
+                Name = "lblVersion",
+                Text = "v" + Program.ToolVersion,
+                AutoSize = false,
+                Width = 96,
+                Height = 16,
+                Left = ClientSize.Width - 108,
+                Top = ClientSize.Height - 20,
+                TextAlign = ContentAlignment.MiddleRight,
+                ForeColor = Color.FromArgb(150, 150, 150),
+                Font = new Font("Microsoft YaHei UI", 8F),
+                Anchor = AnchorStyles.Bottom | AnchorStyles.Right
+            };
+            Controls.Add(lblVersion);
+            lblVersion.BringToFront();
 
             // 给控件加 ASCII 自动化 ID，便于 UIAutomation 脚本测试（也方便以后写自动化）
             btnScan.Name = "btnScan"; btnOpen.Name = "btnOpen"; btnBrowse.Name = "btnBrowse";
