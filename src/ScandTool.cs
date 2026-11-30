@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -27,7 +27,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.0";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.1";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -2025,6 +2025,7 @@ namespace ScandTool
         Panel pnlAdv;
 
         Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
+        Label lblPaper; ComboBox cboPaper;          // 纸张大小：A3 / A4 / 长页（长页不做后处理）
         Label lblDrop, lblSmooth, lblSmoothHint;
         Label lblHoleFill, lblHoleMode;
         Label lblSnap;
@@ -2092,7 +2093,13 @@ namespace ScandTool
 
             // ---------- 扫描参数 ----------
             var g2 = new GroupBox { Text = "扫描参数", Left = 12, Top = 100, Width = 596, Height = 96 };
-            lblDpi = new Label { Text = "DPI", Left = 14, Top = 26, AutoSize = true };
+            lblPaper = new Label { Text = "纸张", Left = 14, Top = 26, AutoSize = true };
+            g2.Controls.Add(lblPaper);
+            cboPaper = new ComboBox { Left = 46, Top = 22, Width = 92, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboPaper.Items.AddRange(new object[] { "A3", "A4", "长页" });
+            cboPaper.SelectedIndexChanged += (s2, e2) => { if (!loading) SaveCfg(); };
+            g2.Controls.Add(cboPaper);
+            lblDpi = new Label { Text = "DPI", Left = 146, Top = 26, AutoSize = true };
             g2.Controls.Add(lblDpi);
             cboDpi = new ComboBox { Left = 48, Top = 22, Width = 84, DropDownStyle = ComboBoxStyle.DropDownList };
             cboDpi.Items.AddRange(new object[] { "200", "300", "600", "1200" });
@@ -2211,7 +2218,7 @@ namespace ScandTool
             chkPostMem.CheckedChanged += (s, e) => { UpdatePostUi(); if (!loading) SaveCfg(); };
             gPost.Controls.Add(chkPostMem);
             cboMemMB = new ComboBox { Left = 452, Top = 22, Width = 86, DropDownStyle = ComboBoxStyle.DropDownList };
-            cboMemMB.Items.AddRange(new object[] { "128 MB", "256 MB", "512 MB", "1024 MB" });
+            cboMemMB.Items.AddRange(new object[] { "128 MB", "256 MB", "512 MB" });   // 32 位进程别超过 512 MB
             cboMemMB.SelectedIndexChanged += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(cboMemMB);
 
@@ -2444,6 +2451,7 @@ namespace ScandTool
             btnPostTest.Name = "btnPostTest"; btnPostBrowse.Name = "btnPostBrowse";
             numPostTimeout.Name = "numPostTimeout";
             cboDpi.Name = "cboDpi"; chkMultiFeed.Name = "chkMultiFeed";
+            lblPaper.Name = "lblPaper"; cboPaper.Name = "cboPaper";
             cboWb.Name = "cboWb"; cboFeeder.Name = "cboFeeder";
             cboDrop.Name = "cboDrop"; numSmooth.Name = "numSmooth";
             cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap"; btnSaveSnap.Name = "btnSaveSnap";
@@ -2471,7 +2479,7 @@ namespace ScandTool
             chkPostMem.Checked = cfg.Get("PostMemBuffer", "0") == "1";
             {
                 int mb = cfg.GetInt("PostMemMaxMB", 256);
-                cboMemMB.SelectedIndex = mb <= 128 ? 0 : (mb <= 256 ? 1 : (mb <= 512 ? 2 : 3));
+                cboMemMB.SelectedIndex = mb <= 128 ? 0 : (mb <= 256 ? 1 : 2);
             }
             cboPostKind.SelectedIndex = Math.Max(0, Math.Min(1, cfg.GetInt("PostKind", 0)));
             txtPostUrl.Text = cfg.Get("PostUrl", "http://192.168.1.202:18080/v1/deskew");
@@ -2481,6 +2489,7 @@ namespace ScandTool
             string dpi = cfg.Get("Dpi", "200");
             if (!cboDpi.Items.Contains(dpi)) dpi = "200";
             cboDpi.SelectedItem = dpi;
+            cboPaper.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("PaperSize", 0)));
             chkMultiFeed.Checked = cfg.Get("MultiFeed", "0") == "1";
             chkContinue.Checked = cfg.Get("Continue", "0") == "1";
 
@@ -2767,6 +2776,7 @@ namespace ScandTool
             cfg.Set("PostScript", txtPostScript.Text.Trim());
             cfg.Set("PostTimeoutSec", ((int)numPostTimeout.Value).ToString());
             cfg.Set("Dpi", (string)cboDpi.SelectedItem ?? "200");
+            cfg.Set("PaperSize", Math.Max(0, cboPaper.SelectedIndex).ToString());
             cfg.Set("MultiFeed", chkMultiFeed.Checked ? "1" : "0");
             cfg.Set("Continue", chkContinue.Checked ? "1" : "0");
             cfg.Set("WbFollower", Math.Max(0, cboWb.SelectedIndex).ToString());
@@ -3147,6 +3157,12 @@ namespace ScandTool
 
             // 无损中间件：只有"图像后处理已启用 + 勾了无损 + 本批没被预检关掉 + 用的是 TWAIN 引擎"时才生效。
             // 生效时暂存区写 TIFF，归档时先占住 <卷号>-<页号>.tif，后台 worker 处理完落 .jpg 并删掉 .tif。
+            bool longPage = cfg.GetInt("PaperSize", 0) == 2;
+            if (longPage && chkPostEnable.Checked)
+            {
+                postBatchOff = true;
+                Ui(() => AddLog("[后处理] 纸张=长页 → 本批不做图像后处理，扫出来什么样就什么样"));
+            }
             bool lossless = chkPostEnable.Checked && chkPostLossless.Checked && !postBatchOff && (scanner is TwainScanner);
             postLosslessThisBatch = lossless;
             postLosslessActive = lossless;
@@ -3342,6 +3358,10 @@ namespace ScandTool
                         dsi = SetCap(dsi, id, val.ToString());
                 }
             }
+            // 纸张尺寸 ICAP_SUPPORTEDSIZES(4386)：A3=11、A4=1、长页(最大/自定义)=0
+            int paperIdx = Math.Max(0, Math.Min(2, cfg.GetInt("PaperSize", 0)));
+            int paperVal = paperIdx == 1 ? 1 : (paperIdx == 2 ? 0 : 11);
+            dsi = SetCap(dsi, 4386, paperVal.ToString());
             dsi = SetCap(dsi, 4376, dpi.ToString());
             dsi = SetCap(dsi, 4377, dpi.ToString());
 
@@ -3425,7 +3445,7 @@ namespace ScandTool
             else Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
 
             // 把实际写入的关键参数记到日志，便于核对
-            string[] ids = { "4352", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
+            string[] ids = { "4352", "4386", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
             var sb = new StringBuilder();
             foreach (var id in ids)
             {
@@ -3440,7 +3460,8 @@ namespace ScandTool
                   " 页边距修复=" + (marginFix ? "开" : "关") + " 填补=" + (padding ? "开" : "关") + "(" + padMm.ToString("0.0") + "mm = " + padWhole + "+" + padFrac + "/65536)" + " 裁切边距=" + cropMm.ToString("0.0") + "mm" +
                   " 装订孔=" + (hole == 0 ? "禁用" : (hole == 1 ? "启用/白" : "启用/背景色")) + " 模式=" + (holeMode == 0 ? "标准" : "高级") +
                   " 空白页检测=" + (blank ? ("开/" + blankMm + "mm") : "关") + "  " + sb);
-            Ui(() => AddLog("  实际写入：" + sb.ToString().Trim() + "　连续扫描=" + (cont ? "开" : "关") + "　白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) + "　进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面"))));
+            Ui(() => AddLog("  实际写入：" + sb.ToString().Trim() + "　连续扫描=" + (cont ? "开" : "关") + "　白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) + "　进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面")) +
+                         "　纸张=" + (paperIdx == 1 ? "A4" : (paperIdx == 2 ? "长页" : "A3"))));
         }
 
         // 数组型能力（containerType=3）：重写 <item> 列表
@@ -4505,7 +4526,6 @@ namespace ScandTool
             {
                 case 0: return 128;
                 case 2: return 512;
-                case 3: return 1024;
                 default: return 256;
             }
         }
@@ -4570,6 +4590,11 @@ namespace ScandTool
         bool PostPreflight()
         {
             if (chkPostEnable == null || !chkPostEnable.Checked) return true;
+            if (cfg.GetInt("PaperSize", 0) == 2)
+            {
+                AddLog("[后处理] 纸张=长页 → 本批跳过图像后处理（不测服务）");
+                return true;
+            }
             postBatchOff = false;
             string msg;
             if (PostCheck(out msg)) { AddLog("[后处理] 预检通过：" + msg); return true; }
@@ -4830,7 +4855,8 @@ namespace ScandTool
             bool mine = job.Batch == postBatchNo;   // 上一批残留的 job 不算进本批小结
             if (job.Lossless)
             {
-                string nmL = Path.GetFileName(job.Path);
+                string nmL = Path.GetFileName(string.IsNullOrEmpty(job.Path) ? job.Target : job.Path)
+                             + (job.Bytes != null ? "（内存）" : "");
                 if (ok && image != null && image.Length > 0)
                 {
                     string errL;
@@ -4839,7 +4865,7 @@ namespace ScandTool
                         postFailStreak = 0;
                         if (mine) postOkCount++;
                         Ui(() => AddLog("  [后处理] ✔ " + nmL + " → " +
-                                        Path.GetFileName(Path.ChangeExtension(job.Path, ".jpg")) + "　" + detail));
+                                        Path.GetFileName(string.IsNullOrEmpty(job.Target) ? Path.ChangeExtension(job.Path, ".jpg") : job.Target) + "　" + detail));
                         return;
                     }
                     detail += "｜" + errL;
