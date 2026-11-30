@@ -22,6 +22,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import struct
 import subprocess
 import sys
@@ -33,6 +34,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERSION = "0.3.0"
+
+# 把同目录 libs/ 加进 sys.path：Windows 版把 Pillow / numpy 装在这里，不动系统 Python
+_LIBS = os.path.join(HERE, "libs")
+if os.path.isdir(_LIBS) and _LIBS not in sys.path:
+    sys.path.insert(0, _LIBS)
+
 START = time.time()
 INFLIGHT = 0
 REQUESTS = 0
@@ -559,8 +566,9 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "service": "scand-post",
                 "version": VERSION,
-                "host": os.uname().nodename,
+                "host": platform.node(),
                 "magick": HAVE_MAGICK,
+                "pillow": HAVE_PIL,
                 "jpegli": HAVE_JPEGLI,
                 "jpegli_bin": JPEGLI_BIN or "",
                 "encoder": ("jpegli-q%s-%s-p%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"],
@@ -649,6 +657,12 @@ def main():
     ap.add_argument("--out", default=None, help="把收到的原始图存这里（排查用）")
     a = ap.parse_args()
     load_settings()
+    # 设置读进来之后再重新探测一次：Windows 上 magick 路径跟 macOS 不同，
+    # 模块导入时（那时还没读 settings.conf）算出来的结果会是错的。
+    global HAVE_MAGICK, HAVE_JPEGLI, JPEGLI_BIN
+    HAVE_MAGICK = have_magick()
+    JPEGLI_BIN = find_jpegli_bin()
+    HAVE_JPEGLI = JPEGLI_BIN is not None
     OUT_DIR = a.out
     MAX_MB = int(cfg_float("MAX_MB", 40))
     bind = a.bind or CFG["BIND"]
