@@ -1014,9 +1014,14 @@ namespace ScandTool
                                 || json.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
                     string ver = JsonString(json, "version"), magick = JsonString(json, "magick_version");
                     bool hasMagick = json.IndexOf("\"magick\": true", StringComparison.Ordinal) >= 0;
+                    bool hasJpegli = json.IndexOf("\"jpegli\": true", StringComparison.Ordinal) >= 0;
+                    string enc = JsonString(json, "encoder");
                     summary = (okField ? "可用" : "回包 ok=false")
                             + "｜版本 " + (string.IsNullOrEmpty(ver) ? "?" : ver)
                             + "｜ImageMagick " + (hasMagick ? "有" : "没有（纠偏可能不可用）")
+                            + (json.IndexOf("\"jpegli\"", StringComparison.Ordinal) >= 0
+                                ? "｜jpegli " + (hasJpegli ? "有" : "没有") : "")
+                            + (string.IsNullOrEmpty(enc) ? "" : "｜编码 " + enc)
                             + "｜" + sw.ElapsedMilliseconds + " ms";
                     if (!string.IsNullOrEmpty(magick) && magick.Length > 60) { /* 只用于日志 */ }
                     return okField;

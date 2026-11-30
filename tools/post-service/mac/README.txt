@@ -1,34 +1,53 @@
-扫描件图像后处理服务（Mac 端）
-=================================
+扫描件图像后处理服务（Mac 端）　v0.3.0
+=========================================
 
-这是给 ScandTool 的「图像后处理」用的常驻服务：ScandTool 每扫完一页就把 JPEG 发过来，
-这边用 ImageMagick 纠偏后把图回传，ScandTool 再覆盖掉原文件。
+ScandTool 每归档一页就把 JPEG 发过来，这边纠偏（可选 jpegli 编码）后回传，ScandTool 原子覆盖原文件。
 
-算法跟 ~/Documents/mac.py 是同一套（阈值 40%、JPEG 质量 85、照片页跳过、蓝图底色补边），
-区别只是：mac.py 是扫完手动拖文件夹批量跑；这个服务是边扫边处理，一页一次请求。
+【怎么用】
+  双击「扫描后处理.command」→ 出现菜单：
+    1 启动   2 停止   3 重启   4 切换编码器(jpegli ⇄ ImageMagick)
+    5 健康检查   6 看最近日志   7 用样例图跑一次(测速+验 DPI)
+    8 打开文件夹   9 设置 jpegli 质量   0 退出
+  菜单顶部实时显示：服务是否在跑、PID、端口、当前编码器。
 
-【怎么启动】
-  双击「启动服务.command」→ 会自动打开一个终端窗口并开始监听 18080。
-  这个窗口别关；关掉就是停服务。
-  想停也可以双击「停止服务.command」。
+  也可以不带菜单直接调：
+    ./扫描后处理.command --status | --start | --stop | --toggle
+    ./扫描后处理.command --test /path/to/page.jpg
 
-【自检】
-  双击「测试连接.command」：会打印本机/局域网健康检查、ImageMagick 版本、进程号。
+【环境（都在本文件夹里）】
+  scand_post_service.py   服务本体（只用标准库 + ImageMagick + Pillow）
+  settings.conf           配置（端口、是否 jpegli、质量、采样、纠偏阈值…）
+  jpegli/                 你放的 jpegli 包（解压后放这里，服务会自动找 jpegli-*/bin/cjpegli）
+  service.log             运行日志
+  service.pid             运行中的进程号
 
-【Windows 那边填什么】
-  服务地址：http://<这台 Mac 的局域网 IP>:18080/v1/deskew
-  点 ScandTool 里的「测试连接」，看到版本号和 ImageMagick 版本就说明通了。
+【编码器两条路】
+  ImageMagick（JPEGLI=0）：magick -deskew 40% -quality 85 直接出 JPEG
+  jpegli（JPEGLI=1）    ：magick 纠偏 → PPM 管道 → cjpegli -q 92 --chroma_subsampling 444
+                          （像素走管道，不落中间文件）
+
+【DPI 问题怎么解决的】
+  cjpegli 不写 JFIF density，ImageMagick 又会写成 DPCM（读出来 198.12 dpi）。
+  服务统一这么做：先从原图读 DPI（JFIF APP0 / EXIF / PNG pHYs），编码完**自己把 JFIF APP0 的
+  unit/X/Y 改回整数值**；所以两条路的输出都是干净的 200×200 / 300×300 dpi。
+  实测：源 200dpi → 输出 200dpi；源 300dpi → 输出 300dpi（Pillow 与 jpegli-show-dpi 双重核对）。
+
+【实测（M4，同一张 3° 倾斜的 200dpi A4 彩色页；"整页"=服务端从收到到出结果）】
+  编码器            输出体积      编码耗时    整页耗时      输出 DPI
+  ImageMagick q85    702 KB      382 ms     434 ms      200×200
+  jpegli q90 / 420   674 KB      415 ms     472 ms      200×200   ← 体积最小
+  jpegli q92 / 444   864 KB      436 ms     495 ms      200×200   ← 默认
+  jpegli q95 / 444  1071 KB      443 ms     499 ms      200×200
+  直的页（<≈0.2°）  不动          0 ms        63 ms      —          ← skip:straight，一个字节都不改
+  300dpi 大页(3599×2639, jpegli q92/444)：2.14 MB → 1.50 MB，编码 719 ms
+
+  Windows → Mac 端到端往返：直页 181 ms｜3° 页 888 ms｜300dpi 页 1.19 s
+
+  结论：加 jpegli 只多花 40~60 ms/页（相对 ImageMagick），而 q90/420 的体积比旧路径还小 4%；
+        直页因为新加的"直页检测"反而更快（63 ms，以前要 ~500 ms 才判断完）。
 
 【常见问题】
-  - 端口被占：先双击「停止服务.command」，再启动。
-  - 提示连不上：确认 Mac 没休眠（系统设置 → 电池 → 防止自动休眠）、和 Windows 在同一网段。
-  - 纠偏不准：改 scand_post_service.py 顶上的配置区（DESKEW_THRESHOLD / LARGE_ANGLE_WARN 等），
-    改完重启服务。参数含义跟 mac.py 完全一样。
-  - 不想让它动某些页（比如照片页）：不用设，服务会自己跳过彩色照片页（彩色占比 > 5%）。
-
-【文件清单】
-  scand_post_service.py   服务本体（只用标准库 + ImageMagick + Pillow）
-  启动服务.command        双击启动（关窗口=停止）
-  停止服务.command        双击停止
-  测试连接.command        双击自检
-  service.log             启动服务.command 之外手动跑时可能产生的日志（可删）
+  - 端口被占：菜单里先 2 停止，再 1 启动。
+  - 提示连不上：确认 Mac 没休眠、和 Windows 同一网段。
+  - 找不到 jpegli：把 jpegli 的 zip 解压到本文件夹下的 jpegli/ 里（保持 jpegli-xxx/bin 与 lib 同级）。
+  - 改了 settings.conf：菜单里按 3 重启（或者用 4/9，它们会自动重启）。

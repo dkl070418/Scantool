@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""扫描件后处理服务（Mac 端常驻，被 ScandTool 的「图像后处理」调用）
+"""扫描件后处理服务（Mac 端常驻，被 ScandTool 的「图像后处理」调用）v0.3.0
 
-算法跟 ~/Documents/mac.py 完全一致（同为 ImageMagick -deskew 40%、quality 85、
-照片页跳过、蓝图用底色补边），区别只是把"批量拖文件夹"换成"HTTP 一页一页处理"，
-这样 ScandTool 扫完一页就能送过来，而不是等整批扫完再跑 mac.py。
+链路：ScandTool 把已经归档的 JPEG POST 过来 → 这边纠偏 → 用 ImageMagick 或 jpegli 重新编码
+      → 按原图 DPI 写回 JFIF → 回传字节 → ScandTool 原子覆盖原文件。
 
-启动：双击"启动服务.command"，或者  python3 scand_post_service.py
-停止：双击"停止服务.command"，或者 pkill -f scand_post_service.py
+编码器两种（settings.conf 里切）：
+  JPEGLI=0  用 ImageMagick 直接出 JPEG（旧行为，快、体积小）
+  JPEGLI=1  用 jpegli 出 JPEG（同等体积画质更好；用管道传像素，不落中间文件）
 
-接口（跟 ScandTool 端约定，见 README.txt）
-  GET  /healthz
-  POST /v1/deskew?vol=<卷号>&page=<页号>   multipart，字段名 file
+DPI 问题：jpegli 的 cjpegli 不写 JFIF density，ImageMagick 又会写成 DPCM（读出来 198.12 dpi）。
+          这里统一做法：先从原图读出 DPI（JFIF APP0 / EXIF），编码后**自己把 JFIF APP0 的 unit/X/Y 改回来**，
+          所以无论走哪条路，输出都是整 200/300 dpi。
+
+配置：同目录 settings.conf（键=值），改了要重启服务（控制台脚本会帮你重启）。
 """
 import argparse
 import base64
+import glob
 import hashlib
 import io
 import json
@@ -28,25 +31,95 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# ========================= 配置区（跟 ~/Documents/mac.py 对齐） =========================
-MAGICK_PATH = "/opt/homebrew/bin/magick"
-ENABLE_DESKEW = True
-DESKEW_THRESHOLD = "40%"
-JPEG_QUALITY = "85"
-LARGE_ANGLE_WARN = 2.0          # 超过这个角度在日志里告警（仍然纠偏）
-PHOTO_COLORFUL_FRAC = 0.05      # 彩色占比超此值判为照片页 → 跳过纠偏
-SKIP_TINY_ANGLE = 0.2           # 角度小于此值视为不倾斜，不重编码（省一次有损；mac.py 里是 0.005，
-                                # 但边扫边处理每页都跑一遍，0.15° 这种扫描器自带的微倾不值得再压一代）
-ENABLE_BLANK_CHECK = False      # 空白页判定（默认关，交给 ScandTool 自己的"跳过空白页"）
-# =====================================================================================
-
-VERSION = "0.2.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "0.3.0"
 START = time.time()
 INFLIGHT = 0
 REQUESTS = 0
 LOCK = threading.Lock()
 OUT_DIR = None
 MAX_MB = 40
+
+# ========================= 默认配置（会被 settings.conf 覆盖） =========================
+DEFAULTS = {
+    "PORT": "18080",
+    "BIND": "0.0.0.0",
+    "DESKEW": "1",              # 1=纠偏 0=只编码（不转）
+    "DESKEW_THRESHOLD": "40%",  # 与 mac.py 一致
+    "MAGICK": "/opt/homebrew/bin/magick",
+    "JPEGLI": "1",              # 1=用 jpegli 编码 0=ImageMagick
+    "JPEGLI_QUALITY": "92",
+    "JPEGLI_SUBSAMPLING": "444",   # 444（文档/彩色文字推荐）/ 420（更小）
+    "JPEG_QUALITY": "85",       # 关闭 jpegli 时用的质量
+    "SKIP_TINY_ANGLE": "0.2",   # 角度小于此值不重编码
+    "LARGE_ANGLE_WARN": "2.0",
+    "MAX_MB": "40",
+}
+CFG = dict(DEFAULTS)
+
+
+def load_settings():
+    path = os.path.join(HERE, "settings.conf")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().upper()
+                if k in CFG:
+                    CFG[k] = v.strip()
+    except Exception as e:
+        print("读 settings.conf 失败（用默认值）：", e, flush=True)
+
+
+def cfg_bool(k):
+    return str(CFG.get(k, "")).strip() in ("1", "true", "True", "yes", "on")
+
+
+def cfg_float(k, d):
+    try:
+        return float(CFG.get(k, d))
+    except Exception:
+        return d
+
+
+# ---------------- jpegli 定位 ----------------
+def find_jpegli_bin():
+    """在 <脚本目录>/jpegli/jpegli-*/bin 里找 cjpegli；都找不到返回 None。"""
+    pats = [os.path.join(HERE, "jpegli", "jpegli-*", "bin"),
+            os.path.join(HERE, "jpegli", "bin")]
+    for p in pats:
+        for d in glob.glob(p):
+            if os.path.exists(os.path.join(d, "cjpegli")):
+                return d
+    return None
+
+
+JPEGLI_BIN = find_jpegli_bin()
+HAVE_JPEGLI = JPEGLI_BIN is not None
+
+
+def jpegli_env():
+    env = dict(os.environ)
+    lib = os.path.join(os.path.dirname(JPEGLI_BIN), "lib")
+    if os.path.isdir(lib):
+        env["DYLD_LIBRARY_PATH"] = lib + (":" + env["DYLD_LIBRARY_PATH"] if env.get("DYLD_LIBRARY_PATH") else "")
+    return env
+
+
+def have_magick():
+    try:
+        r = subprocess.run([CFG["MAGICK"], "-version"], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+HAVE_MAGICK = have_magick()
 
 try:
     from PIL import Image
@@ -56,26 +129,7 @@ except Exception:
     HAVE_PIL = False
 
 
-def have_magick():
-    try:
-        r = subprocess.run([MAGICK_PATH, "-version"], capture_output=True, text=True, timeout=10)
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
-HAVE_MAGICK = have_magick()
-
-
-def magick_version():
-    try:
-        r = subprocess.run([MAGICK_PATH, "-version"], capture_output=True, text=True, timeout=10)
-        return (r.stdout or "").splitlines()[0].strip()
-    except Exception:
-        return ""
-
-
-# ---------------- JPEG 头解析（不依赖 Pillow 也能报尺寸） ----------------
+# ---------------- JPEG 头：尺寸 / DPI 读与写 ----------------
 def jpeg_size(raw):
     if raw[:2] != b"\xff\xd8":
         return None
@@ -88,6 +142,8 @@ def jpeg_size(raw):
         if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7:
             i += 2
             continue
+        if i + 4 > len(raw):
+            break
         seglen = struct.unpack(">H", raw[i + 2:i + 4])[0]
         if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
             h, w = struct.unpack(">HH", raw[i + 5:i + 9])
@@ -96,13 +152,128 @@ def jpeg_size(raw):
     return None
 
 
+def read_dpi(raw):
+    """从 JFIF APP0 或 EXIF 读 DPI；读不到返回 (200,200)。"""
+    try:
+        if raw[:2] != b"\xff\xd8":
+            # PNG：读 pHYs
+            if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                pos = 8
+                while pos + 16 <= len(raw):
+                    ln = int.from_bytes(raw[pos:pos + 4], "big")
+                    tag = raw[pos + 4:pos + 8]
+                    if tag == b"pHYs" and ln >= 9:
+                        x = int.from_bytes(raw[pos + 8:pos + 12], "big")
+                        y = int.from_bytes(raw[pos + 12:pos + 16], "big")
+                        unit = raw[pos + 16]
+                        if unit == 1 and x and y:
+                            return (max(1, round(x * 0.0254)), max(1, round(y * 0.0254)))
+                        return (200, 200)
+                    pos += 12 + ln
+                    if tag == b"IEND":
+                        break
+            return (200, 200)
+        i = 2
+        while i + 4 < len(raw):
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            m = raw[i + 1]
+            if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7:
+                i += 2
+                continue
+            seglen = struct.unpack(">H", raw[i + 2:i + 4])[0]
+            payload = raw[i + 4:i + 2 + seglen]
+            if m == 0xE0 and payload[:5] == b"JFIF\x00" and len(payload) >= 12:
+                unit = payload[7]
+                x = struct.unpack(">H", payload[8:10])[0]
+                y = struct.unpack(">H", payload[10:12])[0]
+                if unit == 1 and x and y:
+                    return (x, y)
+                if unit == 2 and x and y:                     # 像素/厘米
+                    return (max(1, round(x * 2.54)), max(1, round(y * 2.54)))
+                return (200, 200)
+            if m == 0xE1 and payload[:6] == b"Exif\x00\x00":    # 兜底：从 EXIF 的 Resolution 读
+                d = _exif_dpi(payload[6:])
+                if d:
+                    return d
+            i += 2 + seglen
+    except Exception:
+        pass
+    return (200, 200)
+
+
+def _exif_dpi(tiff):
+    try:
+        bo = ">" if tiff[:2] == b"MM" else "<"
+        ifd = struct.unpack(bo + "I", tiff[4:8])[0]
+        n = struct.unpack(bo + "H", tiff[ifd:ifd + 2])[0]
+        unit_v = None
+        xres = yres = None
+        for k in range(n):
+            e = ifd + 2 + k * 12
+            tag = struct.unpack(bo + "H", tiff[e:e + 2])[0]
+            typ = struct.unpack(bo + "H", tiff[e + 2:e + 4])[0]
+            cnt = struct.unpack(bo + "I", tiff[e + 4:e + 8])[0]
+            val = struct.unpack(bo + "I", tiff[e + 8:e + 12])[0]
+            if typ == 3 and cnt == 1:
+                v = struct.unpack(bo + "H", tiff[e + 8:e + 10])[0]
+                if tag == 0x0128:
+                    unit_v = v
+            elif typ == 5 and cnt == 1:
+                off = val
+                num, den = struct.unpack(bo + "II", tiff[off:off + 8])
+                if den:
+                    if tag == 0x011A:
+                        xres = num / den
+                    elif tag == 0x011B:
+                        yres = num / den
+        if xres and yres:
+            return (max(1, round(xres)), max(1, round(yres)))
+    except Exception:
+        pass
+    return None
+
+
+def set_jfif_dpi(jpeg, x, y):
+    """把输出 JPEG 的 JFIF APP0 的 unit/X/Y 改成整 DPI。没有 APP0 就插一个。"""
+    try:
+        if jpeg[:2] != b"\xff\xd8":
+            return jpeg
+        i = 2
+        while i + 4 < len(jpeg):
+            if jpeg[i] != 0xFF:
+                break
+            m = jpeg[i + 1]
+            if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7 or m == 0x01:
+                i += 2
+                continue
+            seglen = struct.unpack(">H", jpeg[i + 2:i + 4])[0]
+            payload = jpeg[i + 4:i + 2 + seglen]
+            if m == 0xE0 and payload[:5] == b"JFIF\x00" and len(payload) >= 12:
+                b = bytearray(jpeg)
+                b[i + 4 + 7] = 1                                  # unit = 1 (dpi)
+                b[i + 4 + 8:i + 4 + 10] = struct.pack(">H", int(x) & 0xFFFF)
+                b[i + 4 + 10:i + 4 + 12] = struct.pack(">H", int(y) & 0xFFFF)
+                return bytes(b)
+            if m == 0xDA:      # 到 SOS 还没见 APP0 → 直接插在 SOI 后面
+                break
+            i += 2 + seglen
+        # 插入 JFIF APP0
+        app0_payload = b"JFIF\x00" + bytes([1, 1, 1]) + struct.pack(">HH", int(x) & 0xFFFF, int(y) & 0xFFFF) + b"\x00\x00"
+        seg = b"\xff\xe0" + struct.pack(">H", len(app0_payload) + 2) + app0_payload
+        return jpeg[:2] + seg + jpeg[2:]
+    except Exception:
+        return jpeg
+
+
+# ---------------- 图像处理 ----------------
 def page_kind(path):
-    """照片页/蓝图页判定，逻辑同 mac.py 的 _page_kind。"""
     if not HAVE_PIL:
         return "text", None
     try:
         im = Image.open(path)
-        im.draft("RGB", (800, 800))      # 判照片/蓝图只需要缩略图，别按满分辨率解码
+        im.draft("RGB", (800, 800))
         im = im.convert("RGB")
         if max(im.size) > 800:
             k = 800.0 / max(im.size)
@@ -114,29 +285,14 @@ def page_kind(path):
         med = np.median(a.reshape(-1, 3), axis=0)
         if colorful > 0.5 and med[2] > med[0] + 30:
             return "blueprint", tuple(int(round(v)) for v in med)
-        if colorful > PHOTO_COLORFUL_FRAC:
+        if colorful > 0.05:
             return "photo", None
         return "text", None
     except Exception:
         return "text", None
 
 
-def probe_angle(path):
-    """用 ImageMagick 探角度（跟 mac.py 一样读 %[deskew:angle]）。"""
-    try:
-        r = subprocess.run([MAGICK_PATH, path, "-deskew", DESKEW_THRESHOLD,
-                            "-format", "%[deskew:angle]", "info:"],
-                           capture_output=True, text=True, timeout=120)
-        t = (r.stdout or "").strip().replace('°', '').replace('deg', '')
-        return float(t) if (r.returncode == 0 and t) else None
-    except Exception:
-        return None
-
-
 def quick_angle(path):
-    """快速估倾斜角（约 30~60 ms）：缩到 1200px 内 → Otsu 反相 → 前景最小外接矩形。
-    只用来判断"要不要动 ImageMagick"；真要纠偏仍由 magick -deskew 负责。
-    估不准（前景太少/太散）时返回 None，交给 magick 决定。"""
     if not HAVE_PIL:
         return None
     try:
@@ -145,18 +301,18 @@ def quick_angle(path):
         return None
     try:
         im = Image.open(path)
-        im.draft("L", (1200, 1200))          # 让 JPEG 解码器直接按 1/8 之类出图，省 10 倍解码时间
+        im.draft("L", (1200, 1200))
         im = im.convert("L")
         w, h = im.size
-        scale = 1200.0 / max(w, h)
-        if scale < 1.0:
-            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
+        k = 1200.0 / max(w, h)
+        if k < 1.0:
+            im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.BILINEAR)
         g = np.asarray(im)
         _, bw = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         ys, xs = np.nonzero(bw)
         if len(xs) < 200:
             return None
-        if len(xs) > 40000:                   # minAreaRect 对百万点很慢，抽稀到 4 万点足够
+        if len(xs) > 40000:
             step = len(xs) // 40000 + 1
             xs, ys = xs[::step], ys[::step]
         pts = np.column_stack([xs, ys]).astype(np.int32)
@@ -170,87 +326,185 @@ def quick_angle(path):
         return None
 
 
-def deskew_file(path):
-    """就地纠偏（跟 mac.py 的 deskew_image 同一条命令）。返回 (ok, angle, ops, err)"""
-    ops = []
-    if not ENABLE_DESKEW:
-        return True, 0.0, ["deskew-off"], ""
-    if not HAVE_MAGICK:
-        return False, None, [], "服务端没有 ImageMagick（%s）" % MAGICK_PATH
+def looks_straight(path, margin=0.98):
+    """判断"这一页本来就很直"（<≈0.2°）：不需要重编码。
 
-    kind, bg = page_kind(path)
-    if kind == "photo":
-        return True, 0.0, ["skip:photo"], ""
+    做法：缩到 800px → 二值化 → 把图像分别旋转 0/±0.5/±1.0/±1.5 度，比较"每行墨迹数的方差"。
+    行投影在摆正时最"锐"（方差最大）。0° 的方差已经接近最好，就认定它是直的。
+    纯 PIL+numpy，一次 15~20 ms（比再用一次 ImageMagick 探角度快 20 倍）。
+    """
+    if not HAVE_PIL:
+        return None
+    try:
+        im = Image.open(path)
+        im.draft("L", (900, 900))
+        im = im.convert("L")
+        w, h = im.size
+        k = 800.0 / max(w, h)
+        if k < 1.0:
+            im = im.resize((max(1, int(w * k)), max(1, int(h * k))), Image.BILINEAR)
+        a = np.asarray(im)
+        thr = np.percentile(a, 12)                 # 取最暗的 12% 当墨迹
+        cut = max(200, min(240, thr))
+        im2 = Image.fromarray(((a <= cut).astype(np.uint8)) * 255)
 
-    # 先用便宜的方法估一下：本来就很直就别再压一代（扫一页 857 ms，一次 magick 要 0.5~1 s）
-    fast = quick_angle(path)
-    if fast is not None and abs(fast) < SKIP_TINY_ANGLE:
-        return True, round(fast, 3), ["skip:straight"], ""
+        def score(ang):
+            r = im2 if ang == 0 else im2.rotate(ang, resample=Image.NEAREST, expand=False)
+            return float(np.var((np.asarray(r) < 128).sum(axis=1)))
 
-    angle = probe_angle(path)
-    if angle is not None and abs(angle) < SKIP_TINY_ANGLE:
-        return True, angle, ["skip:straight"], ""
-    if angle is not None:
-        ops.append("angle:%.2f" % angle)
-        if abs(angle) >= LARGE_ANGLE_WARN:
-            ops.append("warn:large-angle")
-    else:
-        ops.append("angle:unknown")
+        s0 = score(0)
+        best = max(score(a_) for a_ in (-1.5, -1.0, -0.5, 0.5, 1.0, 1.5))
+        return s0 >= best * margin
+    except Exception:
+        return None
 
-    bgstr = "white" if bg is None else "rgb(%d,%d,%d)" % bg
-    if kind == "blueprint":
-        ops.append("bg:blueprint")
-    cmd = [MAGICK_PATH, path,
-           "-background", bgstr,
-           "-deskew", DESKEW_THRESHOLD,
-           "-gravity", "center",
-           "-quality", JPEG_QUALITY,
-           path]
+
+def magick_probe_angle(path):
+    """PIL 不可用时的兜底：让 ImageMagick 报一次角度。"""
+    try:
+        r = subprocess.run([CFG["MAGICK"], path, "-deskew", CFG["DESKEW_THRESHOLD"],
+                            "-format", "%[deskew:angle]", "info:"],
+                           capture_output=True, text=True, timeout=120)
+        t = (r.stdout or "").strip().replace('°', '').replace('deg', '')
+        return float(t) if (r.returncode == 0 and t) else None
+    except Exception:
+        return None
+
+
+def magick_ppm_stdout(src, bg):
+    """magick 纠偏后把 PPM 写到 stdout（不落中间文件）。"""
+    cmd = [CFG["MAGICK"], src, "-background", bg, "-gravity", "center"]
+    if cfg_bool("DESKEW"):
+        cmd += ["-deskew", CFG["DESKEW_THRESHOLD"]]
+    cmd += ["ppm:-"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def encode_with_jpegli(src, dst, dpi):
+    """magick(纠偏) → PPM 管道 → cjpegli → 写 DPI。返回 (编码毫秒, 说明)"""
+    if not HAVE_JPEGLI:
+        raise RuntimeError("找不到 cjpegli")
+    kind, bgc = page_kind(src)
+    bg = "white" if bgc is None else "rgb(%d,%d,%d)" % bgc
+    q = CFG["JPEGLI_QUALITY"]
+    ss = CFG["JPEGLI_SUBSAMPLING"]
+    p1 = magick_ppm_stdout(src, bg)
+    t0 = time.time()
+    try:
+        p2 = subprocess.run([os.path.join(JPEGLI_BIN, "cjpegli"), "-", dst, "-q", q,
+                             "--chroma_subsampling", ss],
+                            stdin=p1.stdout, capture_output=True, env=jpegli_env(), timeout=180)
+    finally:
+        try:
+            p1.stdout.close()
+        except Exception:
+            pass
+        p1.wait()
+    ms = int((time.time() - t0) * 1000)
+    if p1.returncode != 0:
+        raise RuntimeError("magick 纠偏失败：" + (p1.stderr.read() or b"").decode("utf-8", "ignore")[:200])
+    if p2.returncode != 0:
+        raise RuntimeError("cjpegli 失败：" + (p2.stderr or b"").decode("utf-8", "ignore")[:200])
+    # 写回 DPI（cjpegli 不写，ImageMagick 会写成 DPCM）
+    with open(dst, "rb") as f:
+        data = f.read()
+    fixed = set_jfif_dpi(data, dpi[0], dpi[1])
+    if fixed != data:
+        with open(dst, "wb") as f:
+            f.write(fixed)
+    return ms, "jpegli-q%s-%s" % (q, ss)
+
+
+def encode_with_magick(src, dst, dpi):
+    """ImageMagick 就地纠偏并出 JPEG（旧路径）。"""
+    kind, bgc = page_kind(src)
+    bg = "white" if bgc is None else "rgb(%d,%d,%d)" % bgc
+    cmd = [CFG["MAGICK"], src, "-background", bg, "-gravity", "center"]
+    if cfg_bool("DESKEW"):
+        cmd += ["-deskew", CFG["DESKEW_THRESHOLD"]]
+    cmd += ["-quality", CFG["JPEG_QUALITY"], dst]
+    t0 = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    ms = int((time.time() - t0) * 1000)
     if r.returncode != 0:
-        return False, angle, ops, (r.stderr or "").strip()[:300]
-    ops.append("encoder:magick-jpeg-q" + JPEG_QUALITY)
-    return True, angle, ops, ""
+        raise RuntimeError("magick 失败：" + (r.stderr or "")[:200])
+    with open(dst, "rb") as f:
+        data = f.read()
+    fixed = set_jfif_dpi(data, dpi[0], dpi[1])
+    if fixed != data:
+        with open(dst, "wb") as f:
+            f.write(fixed)
+    return ms, "magick-q%s" % CFG["JPEG_QUALITY"]
 
 
 def process(raw):
-    """收图 → 纠偏 → 回图。返回 (result_dict, image_bytes_or_None)"""
-    t0 = time.time()
-    res = {"ok": True, "in_bytes": len(raw),
-           "sha256": hashlib.sha256(raw).hexdigest()[:16],
+    t_all = time.time()
+    res = {"ok": True, "in_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()[:16],
            "ops": [], "image_b64": None}
     size = jpeg_size(raw)
     if size:
         res["w"], res["h"] = size
+    dpi = read_dpi(raw)
+    res["dpi"] = [int(dpi[0]), int(dpi[1])]
 
-    fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="scand-post-")
+    fd, src = tempfile.mkstemp(suffix=".jpg", prefix="scand-post-in-")
+    fd2, dst = tempfile.mkstemp(suffix=".jpg", prefix="scand-post-out-")
+    os.close(fd2)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
-        ok, angle, ops, err = deskew_file(tmp)
-        res["ops"] = ops
-        if angle is not None:
-            res["angle"] = round(angle, 3)
-        if not ok:
-            res["ok"] = False
-            res["error"] = err or "纠偏失败"
-            res["ms"] = int((time.time() - t0) * 1000)
-            return res, None
-        with open(tmp, "rb") as f:
-            out = f.read()
-        if out != raw:
-            size2 = jpeg_size(out)
-            if size2:
-                res["w"], res["h"] = size2
-            res["image_b64"] = base64.b64encode(out).decode("ascii")
-            res["out_bytes"] = len(out)
-        res["ms"] = int((time.time() - t0) * 1000)
-        return res, (out if out != raw else None)
-    finally:
+
+        # 1) 判要不要动
+        if cfg_bool("DESKEW"):
+            kind, _bg = page_kind(src)
+            if kind == "photo":
+                res["ops"] = ["skip:photo"]
+                res["ms"] = int((time.time() - t_all) * 1000)
+                return res, None
+            straight = looks_straight(src)
+            if straight is None:
+                ang = magick_probe_angle(src)
+                straight = (ang is not None and abs(ang) < cfg_float("SKIP_TINY_ANGLE", 0.2))
+                if ang is not None:
+                    res["angle"] = round(ang, 3)
+            if straight:
+                res["ops"] = ["skip:straight"]
+                res["ms"] = int((time.time() - t_all) * 1000)
+                return res, None
+
+        # 2) 编码
+        use_jpegli = cfg_bool("JPEGLI") and HAVE_JPEGLI
+        enc_ms = 0
         try:
-            os.unlink(tmp)
-        except Exception:
-            pass
+            if use_jpegli:
+                enc_ms, enc = encode_with_jpegli(src, dst, dpi)
+            else:
+                enc_ms, enc = encode_with_magick(src, dst, dpi)
+        except Exception as e:
+            # jpegli 挂了就退回 magick，保证这一页还是处理掉
+            res["ops"].append("fallback:" + type(e).__name__)
+            enc_ms, enc = encode_with_magick(src, dst, dpi)
+
+        with open(dst, "rb") as f:
+            out = f.read()
+        out_dpi = read_dpi(out)
+        out_size = jpeg_size(out)
+        res["ops"].append("encoder:" + enc)
+        res["ops"].append("dpi:%dx%d" % (out_dpi[0], out_dpi[1]))
+        res["out_bytes"] = len(out)
+        if out_size:
+            res["w"], res["h"] = out_size
+        res["encode_ms"] = enc_ms
+        res["out_dpi"] = [int(out_dpi[0]), int(out_dpi[1])]
+        res["image_b64"] = base64.b64encode(out).decode("ascii")
+        res["ms"] = int((time.time() - t_all) * 1000)
+        return res, out
+    finally:
+        for p in (src, dst):
+            try:
+                os.unlink(p)
+            except Exception:
+                pass
 
 
 def parse_multipart(body, content_type):
@@ -304,11 +558,13 @@ class Handler(BaseHTTPRequestHandler):
                 "version": VERSION,
                 "host": os.uname().nodename,
                 "magick": HAVE_MAGICK,
-                "magick_version": magick_version(),
-                "pillow": HAVE_PIL,
-                "deskew": ENABLE_DESKEW,
-                "threshold": DESKEW_THRESHOLD,
-                "jpeg_quality": JPEG_QUALITY,
+                "jpegli": HAVE_JPEGLI,
+                "jpegli_bin": JPEGLI_BIN or "",
+                "encoder": ("jpegli-q%s-%s" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"]))
+                           if (cfg_bool("JPEGLI") and HAVE_JPEGLI) else ("magick-q" + CFG["JPEG_QUALITY"]),
+                "deskew": cfg_bool("DESKEW"),
+                "threshold": CFG["DESKEW_THRESHOLD"],
+                "dpi_policy": "按原图写回 JFIF",
                 "uptime_s": int(time.time() - START),
                 "inflight": INFLIGHT,
                 "requests": n,
@@ -366,18 +622,24 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global OUT_DIR, MAX_MB
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bind", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=18080)
+    ap.add_argument("--bind", default=None)
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--out", default=None, help="把收到的原始图存这里（排查用）")
-    ap.add_argument("--max-mb", type=int, default=40)
     a = ap.parse_args()
-    OUT_DIR, MAX_MB = a.out, a.max_mb
-    srv = ThreadingHTTPServer((a.bind, a.port), Handler)
+    load_settings()
+    OUT_DIR = a.out
+    MAX_MB = int(cfg_float("MAX_MB", 40))
+    bind = a.bind or CFG["BIND"]
+    port = a.port or int(cfg_float("PORT", 18080))
+    srv = ThreadingHTTPServer((bind, port), Handler)
     srv.daemon_threads = True
-    print("scand-post %s 监听 %s:%d" % (VERSION, a.bind, a.port), flush=True)
-    print("  ImageMagick: %s" % ("有 → " + magick_version() if HAVE_MAGICK else "没有！纠偏不可用"))
-    print("  关键参数: 阈值 %s / JPEG 质量 %s / 照片页跳过 / 小角度(<%.3f°)不重编码"
-          % (DESKEW_THRESHOLD, JPEG_QUALITY, SKIP_TINY_ANGLE), flush=True)
+    print("scand-post %s 监听 %s:%d" % (VERSION, bind, port), flush=True)
+    print("  ImageMagick: %s" % ("有" if HAVE_MAGICK else "没有！（纠偏不可用）"), flush=True)
+    print("  jpegli     : %s" % ((JPEGLI_BIN if HAVE_JPEGLI else "无") +
+                                 ("（启用：q%s/%s）" % (CFG["JPEGLI_QUALITY"], CFG["JPEGLI_SUBSAMPLING"])
+                                  if cfg_bool("JPEGLI") else "（未启用）")), flush=True)
+    print("  纠偏阈值 %s / 小角度(<%s°)不重编码 / DPI 按原图写回" %
+          (CFG["DESKEW_THRESHOLD"], CFG["SKIP_TINY_ANGLE"]), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

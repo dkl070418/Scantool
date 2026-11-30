@@ -37,8 +37,9 @@
   [arXiv:2403.18589](https://arxiv.org/abs/2403.18589)，独立测试见 [Mochify 2026 对比](https://mochify.app/guides/jpeg-in-2026-jpegli)）。
 - **libjxl 官方 Windows 包（v0.13.0）里没有 `cjpegli.exe`**：已下载 `jxl-x86-windows.zip`(19.8 MB)、`jxl-x86-windows-static.7z`(6.9 MB) 核对，
   `bin\` 里只有 `cjxl/djxl/jxlinfo/benchmark_xl/ssimulacra2…`，**没有 cjpegli/djpegli**，也没有 jpegli 的 .lib。
-- 所以本机要用 jpegli：要么自己 cmake 编（本机没有 C++ 工具链），要么用第三方打包的 exe（如
-  [jpegli-windows-explorer-extension](https://github.com/dhcgn/jpegli-windows-explorer-extension)、[imazen/jpegli-tools 镜像](https://hub.docker.com/r/imazen/jpegli-tools)），要么**放到服务机上编/装**。
+- 所以本机要用 jpegli：要么自己 cmake 编（本机没有 C++ 工具链），要么用第三方打包的 exe。**2026-11-30 更新**：用户已在 Mac 上准备了
+  `jpegli-redux 0.1.1`（macOS arm64，含 `cjpegli`/`djpegli`/`jpegli-encode-dpi`/`jpegli-show-dpi`），服务 v0.3.0 已接入并跑通，
+  见 `notes\09` 第十节（含耗时与 DPI 处理）。
 - 结论：**jpegli 这件事应该跟着服务机走**，正好符合"服务放另一台机"的设想。
 
 ---
