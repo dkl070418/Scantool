@@ -1831,7 +1831,7 @@ namespace ScandTool
 
             lblPostTarget = new Label { Text = "地址", Left = 14, Top = 60, AutoSize = true };
             gPost.Controls.Add(lblPostTarget);
-            txtPostUrl = new TextBox { Left = 52, Top = 56, Width = 336 };
+            txtPostUrl = new TextBox { Left = 52, Top = 56, Width = 300 };
             txtPostUrl.Leave += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(txtPostUrl);
             txtPostScript = new TextBox { Left = 52, Top = 56, Width = 286, Visible = false };
@@ -1843,12 +1843,12 @@ namespace ScandTool
                     if (d.ShowDialog(this) == DialogResult.OK) { txtPostScript.Text = d.FileName; SaveCfg(); }
             };
             gPost.Controls.Add(btnPostBrowse);
-            btnPostTest = new Button { Text = "测试连接", Left = 396, Top = 54, Width = 84, Height = 26 };
+            btnPostTest = new Button { Text = "测试连接", Left = 358, Top = 54, Width = 84, Height = 26 };
             btnPostTest.Click += (s, e) => TestPostInteractive();
             gPost.Controls.Add(btnPostTest);
-            lblPostTimeout = new Label { Text = "超时(秒)", Left = 476, Top = 60, AutoSize = true };
+            lblPostTimeout = new Label { Text = "超时(秒)", Left = 448, Top = 60, AutoSize = true };
             gPost.Controls.Add(lblPostTimeout);
-            numPostTimeout = new NumericUpDown { Left = 528, Top = 56, Width = 56, Minimum = 5, Maximum = 300, Value = 60 };
+            numPostTimeout = new NumericUpDown { Left = 500, Top = 56, Width = 56, Minimum = 5, Maximum = 300, Value = 60 };
             numPostTimeout.ValueChanged += (s, e) => { if (!loading) SaveCfg(); };
             gPost.Controls.Add(numPostTimeout);
             Controls.Add(gPost);
@@ -2348,7 +2348,11 @@ namespace ScandTool
         }
 
         void SaveCfg()
-        {            cfg.Set("Volume", txtVolume.Text.Trim());
+        {
+            // 载入配置的过程中绝不能写盘：那时还有一半控件是默认值（比如 进纸来源 还是 -1），
+            // 一旦写下去就会把配置文件里的好值改成默认值（历史上"每次都变回正面单面"就是这个原因）。
+            if (loading) return;
+            cfg.Set("Volume", txtVolume.Text.Trim());
             cfg.Set("OutRoot", txtOutRoot.Text.Trim());
             cfg.Set("Page", ((int)numPage.Value).ToString());
             cfg.Set("Highlight", ((int)numHighlight.Value).ToString());
@@ -4029,9 +4033,10 @@ namespace ScandTool
             if (txtPostUrl != null) { txtPostUrl.Visible = http; txtPostUrl.Enabled = on; }
             if (txtPostScript != null) { txtPostScript.Visible = !http; txtPostScript.Enabled = on; }
             if (btnPostBrowse != null) { btnPostBrowse.Visible = !http; btnPostBrowse.Enabled = on; }
-            if (btnPostTest != null) btnPostTest.Enabled = true;
+            if (btnPostTest != null) { btnPostTest.Enabled = true; btnPostTest.Visible = http; }   // 脚本模式不需要"测试连接"
+            if (lblPostTimeout != null) lblPostTimeout.Visible = http;
+            if (numPostTimeout != null) { numPostTimeout.Visible = http; numPostTimeout.Enabled = on; }
             if (cboPostKind != null) cboPostKind.Enabled = on;
-            if (numPostTimeout != null) numPostTimeout.Enabled = on;
             if (chkPostEnable != null)
                 chkPostEnable.ForeColor = on ? Color.FromArgb(0, 120, 60) : SystemColors.ControlText;
         }
