@@ -526,6 +526,17 @@ namespace ScandTool
                     string bad = @"http://127.0.0.1:9/v1/deskew";
                     bool ok3 = PostProcess.Healthz(bad, 2000, out sum2, out json);
                     w("不可用服务: " + (ok3 ? "FAIL（本该失败）" : "PASS（优雅失败）") + "｜" + sum2);
+
+                    // 待处理清单（断网/断电后用来补跑的那份文件）
+                    try
+                    {
+                        string pend = PostProcess.WritePendingList(Program.LogDir, "9999999",
+                            new List<string> { @"E:\扫描专区\9999999\9999999-1.jpg", @"E:\扫描专区\9999999\9999999-2.jpg" });
+                        bool exist = File.Exists(pend) && new FileInfo(pend).Length > 50;
+                        w("待处理清单: " + (exist ? "PASS" : "FAIL") + "｜" + pend);
+                        if (exist) File.Delete(pend);
+                    }
+                    catch (Exception ex) { w("待处理清单异常：" + ex.Message); }
                     w(ok && !ok3 ? "RESULT: PASS (post)" : "RESULT: CHECK ABOVE (post)");
                 }
                 catch (Exception ex) { w("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message); }
@@ -915,6 +926,7 @@ namespace ScandTool
         public string Vol;
         public int Page;
         public string Path;
+        public int Batch;      // 属于哪一批（避免上一批残留的队列污染本批小结）
     }
 
     static class PostProcess
@@ -941,12 +953,48 @@ namespace ScandTool
             return u.TrimEnd('/');
         }
 
+        // 用一次 2 秒的 TCP 探测代替"等 60 秒超时"：
+        // Mac 断电/断网时 ARP 没人应，socket 会一直挂着，实测能把一页拖满整个超时时间。
+        public static bool ProbeTcp(string deskewUrl, int timeoutMs, out string err)
+        {
+            err = "";
+            try
+            {
+                string u = NormalizeDeskewUrl(deskewUrl);
+                if (u.Length == 0) { err = "没填服务地址"; return false; }
+                var uri = new Uri(u);
+                int port = uri.Port > 0 ? uri.Port : (uri.Scheme == "https" ? 443 : 80);
+                using (var c = new System.Net.Sockets.TcpClient())
+                {
+                    var ar = c.BeginConnect(uri.Host, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    {
+                        err = "连接超时（" + timeoutMs + " ms，主机不在或网络不通）";
+                        return false;
+                    }
+                    c.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                err = "连接失败：" + ex.Message;
+                return false;
+            }
+        }
+
         // 健康检查：GET /healthz，返回 (ok, 一行摘要, 原始 JSON)
         public static bool Healthz(string deskewUrl, int timeoutMs, out string summary, out string json)
         {
             summary = ""; json = "";
             string url = BaseUrl(NormalizeDeskewUrl(deskewUrl));
             if (url.Length == 0) { summary = "没填服务地址"; return false; }
+            string tcpErr;
+            if (!ProbeTcp(deskewUrl, Math.Min(2000, timeoutMs), out tcpErr))
+            {
+                summary = "连不上：" + tcpErr;
+                return false;
+            }
             for (int attempt = 1; attempt <= 2; attempt++)
             {
                 try
@@ -1007,6 +1055,12 @@ namespace ScandTool
             detail = ""; image = null;
             string url = NormalizeDeskewUrl(deskewUrl);
             if (url.Length == 0) { detail = "没填服务地址"; return false; }
+            string tcpErr;
+            if (!ProbeTcp(deskewUrl, 2000, out tcpErr))
+            {
+                detail = "连不上（2 秒探测）：" + tcpErr;
+                return false;
+            }
             try
             {
                 byte[] raw = File.ReadAllBytes(file);
@@ -1127,6 +1181,19 @@ namespace ScandTool
                 detail = "脚本启动失败：" + ex.Message;
                 return false;
             }
+        }
+
+        // 把没处理成的页写成清单（抽成静态方法，方便自检直接调用）
+        public static string WritePendingList(string logDir, string vol, List<string> items)
+        {
+            if (items == null || items.Count == 0) return "";
+            string file = Path.Combine(logDir, "post-pending-" + vol + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
+            var sb = new StringBuilder();
+            sb.AppendLine("# 这些页没有做后处理（原图都在，只是没纠偏）");
+            sb.AppendLine("# 时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "　卷号：" + vol + "　共 " + items.Count + " 页");
+            foreach (var p in items) sb.AppendLine(p);
+            File.WriteAllText(file, sb.ToString(), Encoding.UTF8);
+            return file;
         }
 
         // 用校验过的新图覆盖原文件：临时文件 → 能解码 → File.Replace
@@ -1646,6 +1713,8 @@ namespace ScandTool
         volatile bool postStop;
         int postOkCount, postFailCount, postFailStreak;
         bool postBatchOff;                // 本批因连续失败已关掉后处理
+        int postBatchNo;                  // 批次号（job 带着它，避免上一批残留污染本批计数）
+        readonly List<string> postPending = new List<string>();   // 没处理成的页（写清单用）
         ComboBox cboHoleFill, cboHoleMode;
         ComboBox cboDrop;                 // 40985 清除颜色：0=无 1=自动 2=白色
         NumericUpDown numSmooth;          // 40960(自动)/41061(白色) 光滑度 -5..5
@@ -2115,7 +2184,7 @@ namespace ScandTool
             chkContinue.CheckedChanged += (s, e) => SaveCfg();
 
             Shown += MainForm_Shown;
-            FormClosing += (s, e) => { DriverWait.Stop(); SaveCfg(); UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE); };
+            FormClosing += MainForm_FormClosing;
             loading = false;
         }
 
@@ -2776,6 +2845,11 @@ namespace ScandTool
             bool scanOk = true;
             lastAborted = false; lastSalvaged = 0;
             postOkCount = 0; postFailCount = 0; postFailStreak = 0;   // 本批后处理统计（postBatchOff 由预检决定，别覆盖）
+            postBatchNo++;                                             // 新批号：上一批残留队列的成败不计入本批
+            WritePostPendingList();                                    // 上一批迟到的失败也先落盘，别被下面清掉
+            lock (postLock) postPending.Clear();
+            int stray = CleanStrayTmpFiles(target);                    // 上次异常退出可能留下 .<页名>.jpg.tmp
+            if (stray > 0) Ui(() => AddLog("[后处理] 清理了 " + stray + " 个残留临时文件"));
             if (every > 1) Ui(() => AddLog("[归档] 边扫边归档：每 " + every + " 页写一次卷目录"));
             scanner.PageSaved = p => { pending.Add(p); if (pending.Count >= every) flushPending(); };
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
@@ -4107,11 +4181,66 @@ namespace ScandTool
             if (postBatchOff) return;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             StartPostWorker();
+            int cap = Math.Max(10, cfg.GetInt("PostQueueMax", 500));
             lock (postLock)
             {
-                postQueue.Enqueue(new PostJob { Vol = txtVolume.Text.Trim(), Page = page, Path = path });
+                if (postQueue.Count >= cap)
+                {
+                    postBatchOff = true;
+                    postPending.Add(path);
+                    if (postPending.Count == 1)
+                        Ui(() => AddLog("[后处理] 积压超过 " + cap + " 页 → 本批不再后处理，只归档（余下的页会写进待处理清单）"));
+                    return;
+                }
+                postQueue.Enqueue(new PostJob { Vol = txtVolume.Text.Trim(), Page = page, Path = path, Batch = postBatchNo });
                 Monitor.Pulse(postLock);
             }
+        }
+
+        // 触发停用后把队列清干净，并把剩下的页记进清单（否则会一页页空转到天荒地老）
+        void DrainPostQueue(string why)
+        {
+            int n = 0;
+            lock (postLock)
+            {
+                while (postQueue.Count > 0)
+                {
+                    var j = postQueue.Dequeue();
+                    postPending.Add(j.Path);
+                    n++;
+                }
+            }
+            if (n > 0) Ui(() => AddLog("[后处理] " + why + " → 清空队列 " + n + " 页，本批剩余页只归档、不后处理"));
+        }
+
+        // 没处理成的页写成清单，方便以后单独补跑（或在 Mac 上挑着跑 mac.py）
+        void WritePostPendingList()
+        {
+            List<string> items;
+            lock (postLock) { items = new List<string>(postPending); }
+            if (items.Count == 0) return;
+            try
+            {
+                string file = PostProcess.WritePendingList(Program.LogDir, txtVolume.Text.Trim(), items);
+                AddLog("[后处理] 待处理清单已写：" + file + "（" + items.Count + " 页）");
+            }
+            catch (Exception ex) { Log.W("[post] 写待处理清单失败：" + ex.Message); }
+        }
+
+        // 清理上次异常退出留下的临时文件（.<页名>.jpg.tmp）
+        int CleanStrayTmpFiles(string dir)
+        {
+            int n = 0;
+            try
+            {
+                if (!Directory.Exists(dir)) return 0;
+                foreach (var f in Directory.GetFiles(dir, ".*.jpg.tmp"))
+                {
+                    try { File.Delete(f); n++; } catch { }
+                }
+            }
+            catch { }
+            return n;
         }
 
         void PostLoop()
@@ -4154,15 +4283,19 @@ namespace ScandTool
             }
             catch (Exception ex) { ok = false; detail = "调用异常：" + ex.Message; }
 
+            bool mine = job.Batch == postBatchNo;   // 上一批残留的 job 不算进本批小结
             if (!ok)
             {
-                postFailCount++; postFailStreak++;
+                if (mine) { postFailCount++; }
+                postFailStreak++;
+                lock (postLock) postPending.Add(job.Path);
                 string nm = Path.GetFileName(job.Path);
                 Ui(() => AddLog("  [后处理] ✗ " + nm + "　" + detail + "　（保留原图）"));
                 if (postFailStreak >= 3 && chkPostEnable.Checked && !postBatchOff)
                 {
                     postBatchOff = true;
                     Ui(() => AddLog("  [后处理] 连续 " + postFailStreak + " 页失败 → 本批停止后处理（扫描继续，原图照常归档）"));
+                    DrainPostQueue("连续失败");
                 }
                 return;
             }
@@ -4170,23 +4303,44 @@ namespace ScandTool
             postFailStreak = 0;
             if (image == null || image.Length == 0)
             {
-                postOkCount++;
+                if (mine) postOkCount++;
                 Ui(() => AddLog("  [后处理] " + Path.GetFileName(job.Path) + " " + detail));
                 return;
             }
             string rep;
             if (PostProcess.ReplaceVerified(job.Path, image, out rep))
             {
-                postOkCount++;
+                if (mine) postOkCount++;
                 string nm = Path.GetFileName(job.Path);
                 Ui(() => AddLog("  [后处理] ✔ " + nm + "　" + detail + "　" + rep));
             }
             else
             {
-                postFailCount++;
+                if (mine) postFailCount++;
+                lock (postLock) postPending.Add(job.Path);
                 string nm = Path.GetFileName(job.Path);
                 Ui(() => AddLog("  [后处理] ✗ " + nm + "　" + rep + "　（保留原图）"));
             }
+        }
+
+        // 关窗口：后处理队列里还有页时问一句（退出后这些页就只保留原图了）
+        void MainForm_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            int left;
+            lock (postLock) left = postQueue.Count;
+            if (left > 0)
+            {
+                var r = MessageBox.Show("图像后处理还有 " + left + " 页没处理完。\r\n" +
+                                        "现在退出的话，这些页只保留原图（不纠偏），并会在 logs\\ 里留一份待处理清单。\r\n\r\n" +
+                                        "仍要退出吗？", "图像后处理", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) { e.Cancel = true; return; }
+                DrainPostQueue("退出前放弃");
+                WritePostPendingList();
+            }
+            DriverWait.Stop();
+            SaveCfg();
+            UnregHot(HK_ENABLE); UnregHot(HK_DISABLE); UnregHot(HK_SCAN);
+            UnregHot(HK_VOLUME); UnregHot(HK_FRONT); UnregHot(HK_HIDE);
         }
 
         // 批次结束：等队列排空（最多 5 秒，再多就不等了，否则界面像卡住），并汇总一次
@@ -4205,10 +4359,13 @@ namespace ScandTool
             int left;
             lock (postLock) left = postQueue.Count;
             int okN = postOkCount, badN = postFailCount;
-            if (okN == 0 && badN == 0 && left == 0) return;
+            int pendN;
+            lock (postLock) pendN = postPending.Count;
+            if (okN == 0 && badN == 0 && left == 0 && pendN == 0) return;
             AddLog("[后处理] 本批小结：成功 " + okN + " 页，失败 " + badN + " 页" +
                    (left > 0 ? "，还有 " + left + " 页在后台继续处理（结果会陆续写日志）" : "") +
                    (postBatchOff ? "（已提前停止）" : ""));
+            WritePostPendingList();
             if (badN > 0)
                 MessageBox.Show("本批图像后处理有 " + badN + " 页没成功（成功 " + okN + " 页）。\r\n" +
                                 "失败页一律保留原图，归档文件都在，不影响使用。\r\n" +
