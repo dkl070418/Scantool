@@ -4727,29 +4727,49 @@ namespace ScandTool
         // 触发停用后把队列清干净，并把剩下的页记进清单（否则会一页页空转到天荒地老）
         void DrainPostQueue(string why)
         {
-            int n = 0, converted = 0, failed = 0;
+            // 注意：本地编码一页要 0.3~0.5 秒，绝不能在持锁的时候做
+            //（会让 UI 冻结十几秒，同时把 worker 的 dequeue 也挡住）。
+            // 所以锁内只做"出队 + 扣内存计数"，锁外再一页一页处理。
+            var drained = new List<PostJob>();
             lock (postLock)
             {
                 while (postQueue.Count > 0)
                 {
                     var j = postQueue.Dequeue();
-                    n++;
-                    if (j.Lossless)
+                    if (j.Bytes != null)
                     {
-                        // 无损模式：队列里的还只是 .tif，必须就地补一张 .jpg，否则卷目录里会缺页
-                        string d2;
-                        if (FinishLosslessPage(j, null, out d2)) converted++;
-                        else { postPending.Add(j.Path); failed++; }
+                        postMemPages = Math.Max(0, postMemPages - 1);
+                        postMemBytes = Math.Max(0, postMemBytes - j.Bytes.Length);
                     }
-                    else postPending.Add(j.Path);
+                    drained.Add(j);
                 }
             }
-            if (n > 0)
+            if (drained.Count == 0) return;
+
+            int converted = 0, failed = 0;
+            foreach (var j in drained)
             {
-                string extra = converted > 0 ? "，其中 " + converted + " 页已用本地编码补成 jpg" : "";
-                if (failed > 0) extra += "，" + failed + " 页仍留在 .tif（见待处理清单）";
-                Ui(() => AddLog("[后处理] " + why + " → 清空队列 " + n + " 页" + extra));
+                try
+                {
+                    if (j.Lossless)
+                    {
+                        // 无损模式：队列里的还只是 .tif（或内存里的 TIFF），必须就地补一张 .jpg，否则卷目录会缺页
+                        string d2;
+                        if (FinishLosslessPage(j, null, out d2)) converted++;
+                        else { lock (postLock) postPending.Add(j.Path ?? j.Target); failed++; }
+                    }
+                    else
+                    {
+                        lock (postLock) postPending.Add(j.Path ?? j.Target);
+                    }
+                }
+                catch (Exception ex) { Log.W("[post] 清队列时处理单页出错（已跳过）：" + ex.Message); }
+                finally { j.Bytes = null; }        // 及时释放引用
             }
+
+            string extra = converted > 0 ? "，其中 " + converted + " 页已用本地编码补成 jpg" : "";
+            if (failed > 0) extra += "，" + failed + " 页没补成（见待处理清单）";
+            Ui(() => AddLog("[后处理] " + why + " → 清空队列 " + drained.Count + " 页" + extra));
         }
 
         // 没处理成的页写成清单，方便以后单独补跑（或在 Mac 上挑着跑 mac.py）
