@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -744,6 +745,129 @@ namespace ScandTool
                 finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
                 return;
             }
+            if (what == "hwlog")
+            {
+                // 驱动硬件错误日志自检：ScandTool.exe --selftest hwlog
+                // 验证"能不能从 ftErlog.log 里取出本批那一条并翻成中文"，同时量一下它的开销。
+                try
+                {
+                    w("驱动日志：" + DriverHw.LogFile + "（存在=" + File.Exists(DriverHw.LogFile) + "）");
+                    w("最近 30 天最后一条：" + (DriverHw.LastSince(DateTime.Now.AddDays(-30)) ?? "<没有>"));
+                    w("最近 1 秒内：" + (DriverHw.LastSince(DateTime.Now.AddMilliseconds(-1000)) ?? "<没有>"));
+
+                    var sw = Stopwatch.StartNew();
+                    for (int i = 0; i < 1000; i++) DriverHw.LastSince(DateTime.Now.AddDays(1));   // 必然短路
+                    sw.Stop();
+                    w("1000 次「文件没动过」短路：共 " + sw.Elapsed.TotalMilliseconds.ToString("0.0") +
+                      " ms，平均 " + (sw.Elapsed.TotalMilliseconds / 1000).ToString("0.0000") + " ms/次");
+
+                    sw = Stopwatch.StartNew();
+                    for (int i = 0; i < 100; i++) DriverHw.LastSince(DateTime.Now.AddDays(-30));  // 真读尾部 8KB + 解析
+                    sw.Stop();
+                    w("100 次「真读尾部 8KB + 解析」：共 " + sw.Elapsed.TotalMilliseconds.ToString("0.0") +
+                      " ms，平均 " + (sw.Elapsed.TotalMilliseconds / 100).ToString("0.000") + " ms/次");
+
+                    sw = Stopwatch.StartNew();
+                    for (int i = 0; i < 100; i++) DriverWait.FindDialogs();
+                    sw.Stop();
+                    w("100 次 FindDialogs（枚举窗口）：共 " + sw.Elapsed.TotalMilliseconds.ToString("0.0") +
+                      " ms，平均 " + (sw.Elapsed.TotalMilliseconds / 100).ToString("0.000") + " ms/次");
+
+                    w("RESULT: PASS (hwlog)");
+                }
+                catch (Exception ex) { w("RESULT: FAIL (hwlog)：" + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
+
+            if (what == "waitdlg")
+            {
+                // 假驱动框自检（不需要扫描仪）：自己造一个标题为「PaperStream IP」的窗口，验证 P0 那条链路
+                //   1) FindDialogs 看得见它  2) Classify 认出「确定」= 错误框  3) ClickButton 真能点掉
+                try
+                {
+                    IntPtr fakeHwnd = IntPtr.Zero;
+                    var th = new Thread(() =>
+                    {
+                        try
+                        {
+                            var f = new Form
+                            {
+                                Text = "PaperStream IP",
+                                Width = 420,
+                                Height = 170,
+                                StartPosition = FormStartPosition.Manual,
+                                Location = new Point(80, 80)
+                            };
+                            var b = new Button { Text = "确定", Left = 300, Top = 80, Width = 90, Height = 30 };
+                            b.Click += (s2, e2) => { try { f.Close(); } catch { } };
+                            f.Controls.Add(b);
+                            f.Shown += (s2, e2) => { try { fakeHwnd = f.Handle; } catch { } };
+                            Application.Run(f);
+                        }
+                        catch (Exception ex) { Log.W("[selftest] 假框线程异常：" + ex.Message); }
+                    });
+                    th.SetApartmentState(ApartmentState.STA);
+                    th.IsBackground = true;
+                    th.Start();
+                    Thread.Sleep(1500);
+
+                    var found = DriverWait.FindDialogs();
+                    w("FindDialogs 看到 " + found.Count + " 个「PaperStream IP」框（期望 ≥1）");
+                    if (found.Count == 0) { w("RESULT: FAIL (waitdlg)：没看到自造的框"); }
+                    else
+                    {
+                        IntPtr h = fakeHwnd != IntPtr.Zero ? fakeHwnd : found[found.Count - 1];
+                        string kind = DriverWait.Classify(h);
+                        w("识别类型：" + (kind == "" ? "<空>" : kind) + "（期望 error）");
+                        bool clicked = DriverWait.ClickButton(h, "确定", "OK");
+                        w("点「确定」：" + (clicked ? "成功" : "失败"));
+                        Thread.Sleep(600);
+                        w("点完剩余的框：" + DriverWait.FindDialogs().Count + " 个（期望 0）");
+
+                        // 第二个假框：确定+取消（像驱动设置窗）→ 必须判成 dialog，不能被当成硬件错误框
+                        IntPtr h2 = IntPtr.Zero;
+                        var th2 = new Thread(() =>
+                        {
+                            try
+                            {
+                                var f2 = new Form
+                                {
+                                    Text = "PaperStream IP",
+                                    Width = 420,
+                                    Height = 170,
+                                    StartPosition = FormStartPosition.Manual,
+                                    Location = new Point(120, 140)
+                                };
+                                var ok2 = new Button { Text = "确定", Left = 190, Top = 80, Width = 90, Height = 30 };
+                                var cc2 = new Button { Text = "取消", Left = 300, Top = 80, Width = 90, Height = 30 };
+                                ok2.Click += (s2, e2) => { try { f2.Close(); } catch { } };
+                                cc2.Click += (s2, e2) => { try { f2.Close(); } catch { } };
+                                f2.Controls.Add(ok2);
+                                f2.Controls.Add(cc2);
+                                f2.Shown += (s2, e2) => { try { h2 = f2.Handle; } catch { } };
+                                Application.Run(f2);
+                            }
+                            catch (Exception ex) { Log.W("[selftest] 假框2线程异常：" + ex.Message); }
+                        });
+                        th2.SetApartmentState(ApartmentState.STA);
+                        th2.IsBackground = true;
+                        th2.Start();
+                        Thread.Sleep(1500);
+                        string kind2 = h2 != IntPtr.Zero ? DriverWait.Classify(h2) : "<没拿到句柄>";
+                        w("识别「确定+取消」框：" + (kind2 == "" ? "<空>" : kind2) + "（期望 dialog）");
+                        if (h2 != IntPtr.Zero) DriverWait.ClickButton(h2, "取消", "Cancel");
+                        Thread.Sleep(600);
+
+                        bool pass = (kind == "error") && clicked && (kind2 == "dialog");
+                        w(pass ? "RESULT: PASS (waitdlg)" : "RESULT: FAIL (waitdlg)");
+                    }
+                }
+                catch (Exception ex) { w("RESULT: FAIL (waitdlg)：" + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
+
             try
             {
                 // 1. 生成 ScanTool 配置（200dpi -> staging）
@@ -1726,7 +1850,8 @@ namespace ScandTool
     // ---------------- 驱动「要继续扫描…」等待框自动完成 ----------------
     // 连续扫描时驱动会弹「要继续扫描，请在扫描仪上载入文档」的框，点「完成」才结束本批。
     // 该框是 CustomLanguage.exe 画的 Qt 窗口，标题固定为 "PaperStream IP"，按钮文字 完成/确定。
-    // 只能按按钮文字区分：完成=续扫提示（自动点掉）；确定=错误提示（保留给用户看）。
+    // 只能按按钮文字区分：完成=续扫提示（到点自动点掉）；确定=硬件错误提示
+    //   （默认不自动点，只记录日志 + 把界面文字改成"等驱动确认…"；config 里 ErrorBoxAutoOk=N 才自动点）。
     static class DriverWait
     {
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
@@ -1737,10 +1862,16 @@ namespace ScandTool
 
         static Thread worker;
         static volatile bool running;
-        static readonly Dictionary<IntPtr, DateTime> seen = new Dictionary<IntPtr, DateTime>();
+        // 每个驱动框的状态：第一次看到的时间、类型（error=只有「确定」/continue=有「完成」/dialog=确定+取消/progress=只有「取消」）
+        class DlgState { public DateTime First; public string Kind; public DateTime LastNote; }
+        static readonly Dictionary<IntPtr, DlgState> dq = new Dictionary<IntPtr, DlgState>();
 
-        public static volatile int WaitSeconds = 5;   // 0 = 不自动点；改这个字段即时生效（工作线程每轮都读）
+        public static volatile int WaitSeconds = 5;      // 续扫提示「完成」：等 N 秒自动点；0 = 不自动点
+        public static volatile int ErrorBoxAutoOk = 0;   // 硬件错误框「确定」：等 N 秒自动点；0 = 不自动点（默认）
+        public static volatile int DialogCount;          // 当前可见驱动框数量：扫描等待循环用它区分"在等人点框"和"真卡死"
+        public static volatile int ErrorBoxCount;        // 其中"硬件错误框"（有「确定」）的数量
         public static Action<string> Report;        // 日志回调（切回 UI 线程）
+        public static Action<string> Status;        // 状态回调（切回 UI 线程）：文字；null = 恢复正常
 
         public static List<IntPtr> FindDialogs()
         {
@@ -1784,29 +1915,112 @@ namespace ScandTool
         static void Tick()
         {
             var now = FindDialogs();
+            DialogCount = now.Count;
             tickCount++;
             if (now.Count != lastCount) { lastCount = now.Count; Log.W("[waitdlg] 驱动提示窗口数=" + now.Count); }
-            foreach (var k in new List<IntPtr>(seen.Keys))
-                if (!now.Contains(k)) seen.Remove(k);
+
+            // 已经消失的框：错误框消失时把界面文字恢复
+            foreach (var k in new List<IntPtr>(dq.Keys))
+            {
+                if (now.Contains(k)) continue;
+                var gone = dq[k];
+                dq.Remove(k);
+                if (gone.Kind == "error")
+                {
+                    Log.W("[waitdlg] 驱动错误提示框已关闭");
+                    var st0 = Status; if (st0 != null) { try { st0(null); } catch { } }
+                }
+            }
 
             foreach (var h in now)
             {
-                DateTime first;
-                if (!seen.TryGetValue(h, out first)) { seen[h] = DateTime.Now; continue; }
-                if (WaitSeconds <= 0) continue;
-                if ((DateTime.Now - first).TotalSeconds < WaitSeconds) continue;
+                DlgState st;
+                if (!dq.TryGetValue(h, out st))
+                {
+                    st = new DlgState { First = DateTime.Now, Kind = Classify(h) };
+                    st.LastNote = st.First;
+                    dq[h] = st;
+                    if (st.Kind == "error")
+                    {
+                        // 硬件错误框：驱动在等一个人点「确定」，整个扫描会挂在这里。
+                        // 2026-12-03 实测：框弹出后静默 112 秒，TWAIN 只回了个 Cancel，日志上看不出是硬件故障。
+                        Log.W("[waitdlg] ⚠ 驱动弹出硬件错误提示框（有「确定」按钮）：扫描被驱动挂起，点掉它才会继续");
+                        var rep0 = Report; if (rep0 != null) { try { rep0("⚠ 驱动弹出硬件错误提示框，扫描已挂起（等驱动确认；框在屏幕上，标题 PaperStream IP）"); } catch { } }
+                        var stat = Status; if (stat != null) { try { stat("等驱动确认（硬件错误）…"); } catch { } }
+                    }
+                }
 
-                // 只处理「完成」按钮（续扫提示）；错误框是「确定」，不动它
+                double age = (DateTime.Now - st.First).TotalSeconds;
+
+                if (st.Kind == "error")
+                {
+                    // 每 30 秒留一行痕迹：别再出现「日志里 112 秒什么都没有」
+                    if ((DateTime.Now - st.LastNote).TotalSeconds >= 30)
+                    {
+                        st.LastNote = DateTime.Now;
+                        Log.W("[waitdlg] 驱动错误框仍在等待确认（已 " + (int)age + " 秒）");
+                    }
+                    // 默认不自动点（硬件错误该让人看一眼）；config 里 ErrorBoxAutoOk=N 才点
+                    if (ErrorBoxAutoOk > 0 && age >= ErrorBoxAutoOk && ClickButton(h, "确定", "OK"))
+                    {
+                        Log.W("[waitdlg] 已自动点「确定」（硬件错误框等 " + ErrorBoxAutoOk + " 秒）");
+                        dq.Remove(h);
+                    }
+                    continue;      // 错误框绝不走「完成」那条续扫逻辑
+                }
+
+                if (WaitSeconds <= 0) continue;
+                if (age < WaitSeconds) continue;
+
+                // 只处理「完成」按钮（续扫提示）
                 if (ClickButton(h, "完成"))
                 {
-                    seen.Remove(h);
+                    dq.Remove(h);
                     Log.W("[waitdlg] 已自动点「完成」，结束本批");
-                    if (Report != null) Report("驱动「要继续扫描」提示已自动完成（等待 " + WaitSeconds + " 秒无续纸），本批正常结束");
+                    var rep = Report; if (rep != null) { try { rep("驱动「要继续扫描」提示已自动完成（等待 " + WaitSeconds + " 秒无续纸），本批正常结束"); } catch { } }
                 }
             }
+
+            // 供扫描等待循环判断：屏幕上还有几个"硬件错误框"（这类框要给人处理，不能无限挂住）
+            int errs = 0;
+            foreach (var kv in dq) if (kv.Value.Kind == "error") errs++;
+            ErrorBoxCount = errs;
         }
 
-        static bool ClickButton(IntPtr hwnd, string caption)
+        // 按按钮文字判断这个框是哪一类：
+        //   完成=续扫提示；只有「确定」=硬件错误框（实测截图只有这一个按钮）；
+        //   确定+取消=别的对话框（例如驱动设置），不当错误框处理；只有取消=进度框（正在扫描/正在处理）
+        internal static string Classify(IntPtr hwnd)
+        {
+            var names = ButtonNames(hwnd);
+            bool ok = names.Contains("确定") || names.Contains("OK");
+            bool cancel = names.Contains("取消") || names.Contains("Cancel");
+            bool fin = names.Contains("完成");
+            if (fin) return "continue";
+            if (ok && !cancel) return "error";
+            if (ok && cancel) return "dialog";
+            if (cancel) return "progress";
+            return "";
+        }
+
+        static List<string> ButtonNames(IntPtr hwnd)
+        {
+            var names = new List<string>();
+            try
+            {
+                var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+                if (root == null) return names;
+                var cond = new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                    System.Windows.Automation.ControlType.Button);
+                foreach (System.Windows.Automation.AutomationElement b in root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond))
+                    try { names.Add(b.Current.Name); } catch { }
+            }
+            catch (Exception ex) { Log.W("[waitdlg] 读取按钮失败：" + ex.Message); }
+            return names;
+        }
+
+        internal static bool ClickButton(IntPtr hwnd, params string[] captions)
         {
             try
             {
@@ -1818,7 +2032,10 @@ namespace ScandTool
                 var buttons = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
                 foreach (System.Windows.Automation.AutomationElement b in buttons)
                 {
-                    if (b.Current.Name != caption || !b.Current.IsEnabled) continue;
+                    string nm; try { nm = b.Current.Name; } catch { continue; }
+                    bool want = false;
+                    foreach (var c in captions) if (nm == c) { want = true; break; }
+                    if (!want || !b.Current.IsEnabled) continue;
                     var inv = b.GetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern)
                               as System.Windows.Automation.InvokePattern;
                     if (inv != null) { inv.Invoke(); return true; }
@@ -1826,6 +2043,106 @@ namespace ScandTool
             }
             catch (Exception ex) { Log.W("[waitdlg] 点击失败：" + ex.Message); }
             return false;
+        }
+    }
+
+    // 驱动僵住的专用异常：BatchScan 见到它不重试（往已经卡住的 DS 里再灌一次 .dsi 只会更糟），
+    // 上层 catch 到就按"中断"处理，并提示点框或做深度复位。
+    class ScanWedgedException : Exception
+    {
+        public ScanWedgedException(string msg) : base(msg) { }
+    }
+
+    // ---------------- 驱动自己的硬件错误日志 ----------------
+    // C:\ProgramData\Fujitsu\Fjtwain\Dump\ftErlog.log 里记着每次硬件故障的真名，例如：
+    //   20261203120808=fi-7460 ,848005c3,00000097,Background changeover unit failure
+    // TWAIN 层只能把这类故障降级成一个 Cancel（我们翻成"开盖/卡纸/纸道无纸/用户取消"），
+    // 从工具日志上根本看不出是硬件。所以每批结束时读一次"本批期间的最后一条"，翻成中文补进日志。
+    //
+    // 成本控制（重要）：
+    //   1) 先看文件修改时间 —— 本批期间驱动没写过就直接返回，只花一次 stat（微秒级），不读文件；
+    //   2) 真读过也只读尾部 8 KB（这份文件长期只有几 KB，且每条一行）；
+    //   3) 只在"批次结束/中断"调用一次，不在扫描过程中轮询。
+    static class DriverHw
+    {
+        public static string LogFile = @"C:\ProgramData\Fujitsu\Fjtwain\Dump\ftErlog.log";
+        static readonly Encoding Enc = Encoding.GetEncoding(936);   // 驱动按 GBK 写（内容是英文+设备名）
+
+        // 取"since 之后"的最后一条；没有就返回 null。永不抛异常（读不到就当没有）。
+        public static string LastSince(DateTime since)
+        {
+            try
+            {
+                var fi = new FileInfo(LogFile);
+                if (!fi.Exists || fi.Length == 0) return null;
+                // 早于本批开始写的，一律不算（避免把上一批/昨天的错误算到这一批头上）
+                if (fi.LastWriteTime < since.AddSeconds(-1)) return null;
+
+                const int Tail = 8192;
+                long start = Math.Max(0, fi.Length - Tail);
+                byte[] buf;
+                using (var fs = new FileStream(LogFile, FileMode.Open, FileAccess.Read,
+                                               FileShare.ReadWrite | FileShare.Delete))
+                {
+                    fs.Seek(start, SeekOrigin.Begin);
+                    int n = (int)Math.Min(Tail, fs.Length - start);
+                    buf = new byte[n];
+                    int got = 0;
+                    while (got < n)
+                    {
+                        int r = fs.Read(buf, got, n - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                    if (got != n) Array.Resize(ref buf, got);
+                }
+
+                string best = null;
+                DateTime bestAt = DateTime.MinValue;
+                foreach (var raw in Enc.GetString(buf).Split('\n'))
+                {
+                    string line = raw.TrimEnd('\r').Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq != 14) continue;                       // 只要 yyyyMMddHHmmss=... 这种行
+                    DateTime t;
+                    if (!DateTime.TryParseExact(line.Substring(0, 14), "yyyyMMddHHmmss",
+                                                CultureInfo.InvariantCulture, DateTimeStyles.None, out t)) continue;
+                    if (t < since) continue;
+                    if (t >= bestAt) { bestAt = t; best = line.Substring(eq + 1); }
+                }
+                if (best == null) return null;
+
+                // 字段：设备名 , 代码 , 状态 , 英文说明（右侧补空格）
+                var parts = best.Split(',');
+                string code = parts.Length > 1 ? parts[1].Trim() : "";
+                string msg = parts.Length > 3 ? parts[3].Trim() : best.Trim();
+                string zh = Zh(msg);
+                var sb = new StringBuilder("驱动记录：").Append(zh);
+                if (code.Length > 0) sb.Append("（").Append(code).Append(" @ ").Append(bestAt.ToString("HH:mm:ss")).Append("）");
+                if (zh != msg) sb.Append("，原文 ").Append(msg);
+                return sb.ToString();
+            }
+            catch (Exception ex)
+            {
+                Log.W("[hw] 读驱动硬件日志失败（忽略）：" + ex.Message);
+                return null;
+            }
+        }
+
+        // 驱动硬件术语 → 中文（认识的说清楚，不认识的原文照抄，别编）
+        static string Zh(string msg)
+        {
+            switch (msg)
+            {
+                case "Cover open": return "开盖（上盖/ADF 盖没合好）";
+                case "Document jam": return "卡纸";
+                case "Multifeed": return "多页进纸";
+                case "No document has been loaded.": return "纸道里没有纸";
+                case "Feed mode switched": return "进纸模式切换（正面/背面）";
+                case "Background changeover unit failure":
+                    return "背面转接（背景切换）机构故障——硬件错误，不是卡纸/缺纸；装好外壳或查该机构连杆/传感器";
+                default: return msg;
+            }
         }
     }
 
@@ -2048,6 +2365,7 @@ namespace ScandTool
         const int HK_ENABLE = 0x9001, HK_DISABLE = 0x9002, HK_SCAN = 0x9003, HK_VOLUME = 0x9004, HK_FRONT = 0x9005, HK_HIDE = 0x9006;
         TextBox txtLog;
         bool busy;
+        bool autoOkLogged;      // 「硬件错误框自动点确定」阈值只在启动/改动时记一次日志
         bool loading = true;
         string lastSuggestKey = "";      // 上次推算页号时的 根目录|卷号
         bool suppressPageEvent;          // 程序改页号时不当作"用户手改"
@@ -3280,13 +3598,19 @@ namespace ScandTool
                 }
             }
             catch (Exception ex) { Log.W("[post] 内存模式初始化失败：" + ex.Message); }
+            DateTime batchStart = DateTime.Now;   // 只用来判断"驱动硬件日志里哪条属于本批"
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
             catch (Exception ex)
             {
                 scanOk = false; lastAborted = true;
                 Ui(() => AddLog("扫描中断：" + Scanner.Describe(ex) + Scanner.Hint(ex)));
+                if (ex is ScanWedgedException)
+                    Ui(() => AddLog("　→ 请先在屏幕上点掉 PaperStream IP 的弹框；驱动若已僵住，用「深度复位」（会重启本工具）"));
             }
             finally { scanner.PageSaved = null; }
+            // 把驱动自己的硬件错误日志翻成一行补进工具日志：本批期间驱动没写过就只花一次 stat，不读文件
+            string hwNote = DriverHw.LastSince(batchStart);
+            if (!string.IsNullOrEmpty(hwNote)) Ui(() => AddLog("[硬件] " + hwNote));
             Ui(() => AddLog("扫描" + (scanOk ? "结束" : "中断") + "，用时 " + Math.Round(sw.Elapsed.TotalSeconds, 1) + " 秒"));
 
             // 收尾：先把不足 every 页的余数归档，再把暂存区里剩下的（中断时已落盘的、或 ScandAll 引擎写的）一并归档
@@ -4526,7 +4850,31 @@ namespace ScandTool
                 bool changed = DriverWait.WaitSeconds != eff;
                 DriverWait.WaitSeconds = eff;
                 DriverWait.Report = s => { try { BeginInvoke((Action)(() => AddLog(s))); } catch { } };
-                if (eff > 0) DriverWait.Start();     // Start() 是幂等的，线程已在跑就直接返回
+                // 驱动弹错误框时把按钮文字改成"等驱动确认…"（框一关再还原），省得看着像自己卡死
+                DriverWait.Status = s =>
+                {
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (btnScan == null || !busy) return;
+                            btnScan.Text = string.IsNullOrEmpty(s) ? "扫描中…" : s;
+                        }));
+                    }
+                    catch { }
+                };
+                // 硬件错误框自动点「确定」：默认关（0）；config.ini 里 ErrorBoxAutoOk=N 秒才自动点
+                int ebOk = cfg.GetInt("ErrorBoxAutoOk", 0);
+                if (ebOk < 0) ebOk = 0;
+                if (ebOk > 600) ebOk = 600;
+                if (DriverWait.ErrorBoxAutoOk != ebOk || !autoOkLogged)
+                {
+                    autoOkLogged = true;
+                    DriverWait.ErrorBoxAutoOk = ebOk;
+                    Log.W("[waitdlg] 硬件错误框自动点「确定」=" + (ebOk == 0 ? "关（只记录，留给人工看）" : ebOk + " 秒"));
+                }
+                // 监听线程必须一直跑：即使不自动点「完成」，也要靠它发现"硬件错误框"并把状态反映到界面
+                DriverWait.Start();     // Start() 是幂等的，线程已在跑就直接返回
                 if (changed)
                     Log.W("[waitdlg] 等待阈值已改为 " + (eff == 0 ? "不自动点" : eff + " 秒") + "（工作线程每 0.5 秒读一次，立即生效）");
             }

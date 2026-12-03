@@ -249,6 +249,7 @@ namespace ScandTool
         public void BatchScan(string tmpFolder, IntPtr hwnd)
         {
             try { BatchScanOnce(tmpFolder, hwnd); }
+            catch (ScanWedgedException) { throw; }   // 驱动僵住/报错后不收尾：不重试（往卡住的 DS 里再灌一次 .dsi 只会更糟）
             catch (Exception ex)
             {
                 Log.W("[twain] 本批启动失败，关闭数据源后重试一次：" + ex.Message);
@@ -280,6 +281,8 @@ namespace ScandTool
             catch { }
             bool done = false;
             bool aborted = false;
+            string lastErr = "";
+            var idle = Stopwatch.StartNew();      // 距上一次"有动静"（收到图/可传输/报错）多久：判定卡死用
             EventHandler<DataTransferredEventArgs> onData = null;
             EventHandler<TransferReadyEventArgs> onReady = null;
             EventHandler onDisabled = null;
@@ -293,6 +296,7 @@ namespace ScandTool
                 {
                     try
                     {
+                        idle.Restart();
                         seq++;
                         string path = Path.Combine(tmpFolder, seq.ToString("0000") + (LosslessStaging ? ".tif" : ".jpg"));
                         SaveDib(e.NativeData, path);
@@ -304,9 +308,9 @@ namespace ScandTool
                     }
                     catch (Exception ex) { Log.W("[twain] 存图失败：" + ex.Message); }
                 };
-                onReady = (o, e) => { };   // 不主动 CancelAll：让驱动按 41044/续纸逻辑走
+                onReady = (o, e) => { idle.Restart(); };   // 不主动 CancelAll：让驱动按 41044/续纸逻辑走
                 onDisabled = (o, e) => { done = true; srcEnabled = false; };
-                onError = (o, e) => { aborted = true; Log.W("[twain] 驱动报错：" + DescribeError(e.ReturnCode)); };
+                onError = (o, e) => { aborted = true; lastErr = DescribeError(e.ReturnCode); Log.W("[twain] 驱动报错：" + lastErr); };
 
                 session.DataTransferred += onData;
                 session.TransferReady += onReady;
@@ -318,14 +322,54 @@ namespace ScandTool
                 srcEnabled = true;
                 Log.W("[twain] 已启用扫描仪（NoUI）");
 
-                var sw = Stopwatch.StartNew();
+                // 等待本批结束。三条规矩（2026-12-03 拆机实测后定）：
+                //   1) 驱动报错（TransferError）不能只记一笔就接着空等 —— 它可能既不收尾也不再来事件，
+                //      界面就永远停在"扫描中"，这正是拆机时遇到的"停不了也继续不了"；
+                //   2) 屏幕上有驱动框时算"在等人点框"，不算卡死：续扫提示（完成）可以等很久，
+                //      硬件错误框（确定）最多等 10 分钟，超了放弃本批，别把工具挂死；
+                //   3) 没有任何事件、也没有框，90 秒就判卡死（原来是 30 分钟，还要自动重试一次，最长能挂一小时）。
+                var dlgCheck = Stopwatch.StartNew();
+                var errSince = Stopwatch.StartNew();
+                bool dlgVisible = false, errVisible = false, abortHandled = false;
                 while (!done)
                 {
                     Application.DoEvents();
                     Thread.Sleep(15);
-                    if (sw.Elapsed.TotalMinutes > 30) { aborted = true; throw new Exception("扫描超时（30 分钟）"); }
+
+                    // 每 0.5 秒看一次驱动框（EnumWindows 很便宜，但没必要每 15ms 跑）
+                    if (dlgCheck.ElapsedMilliseconds >= 500)
+                    {
+                        dlgCheck.Restart();
+                        bool dlg = DriverWait.DialogCount > 0;
+                        if (!dlg) dlg = DriverWait.FindDialogs().Count > 0;
+                        if (dlg && !dlgVisible) { dlgVisible = true; }
+                        else if (!dlg && dlgVisible) { dlgVisible = false; idle.Restart(); }   // 框关了，重新计闲置
+
+                        bool eb = DriverWait.ErrorBoxCount > 0;
+                        if (eb && !errVisible) { errVisible = true; errSince.Restart(); }
+                        else if (!eb) errVisible = false;
+                    }
+
+                    if (aborted && !abortHandled)
+                    {
+                        abortHandled = true;
+                        // Cancel 之后驱动通常紧跟着 SourceDisabled，给它 8 秒自己收尾；收不了就判僵住
+                        var grace = Stopwatch.StartNew();
+                        while (!done && grace.ElapsedMilliseconds < 8000) { Application.DoEvents(); Thread.Sleep(15); }
+                        if (!done)
+                        {
+                            Log.W("[twain] 驱动报错后没有收尾，提前结束等待：" + lastErr);
+                            throw new ScanWedgedException("驱动报错后未收尾（已收 " + seq + " 页）：" + lastErr);
+                        }
+                        break;
+                    }
+
+                    if (!dlgVisible && idle.Elapsed.TotalSeconds >= 90)
+                        throw new ScanWedgedException("驱动 90 秒没有任何事件（屏幕也没有提示框），判定卡死（已收 " + seq + " 页）");
+                    if (errVisible && errSince.Elapsed.TotalSeconds >= 600)
+                        throw new ScanWedgedException("驱动错误框 10 分钟无人处理，放弃本批（已收 " + seq + " 页）：请点掉扫描仪侧的弹框，或用「深度复位」");
                 }
-                Log.W("[twain] 驱动已结束本批，共 " + seq + " 页");
+                if (done) Log.W("[twain] 驱动已结束本批，共 " + seq + " 页");
             }
             finally
             {
