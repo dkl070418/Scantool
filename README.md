@@ -8,6 +8,7 @@
 | | |
 |---|---|
 | 版本 | **v1.1.2**（2026-12-04） |
+| 下载 | [Releases → v1.1.2](https://github.com/dkl070418/Scantool/releases/tag/v1.1.2)：`ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用）或单文件 `ScandTool-v1.1.2.exe`（536,576 B，需与 template/config 一起用） |
 | 便携包 | `dist\ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用，含 README.txt；配置目录全在 exe 旁） |
 | 运行环境 | Windows 7+ / x86（64 位系统照跑）+ **PaperStream IP (TWAIN) 驱动**；不需要 ScandAll PRO |
 | 本轮新增 | 驱动异常防护：认出驱动的硬件错误框并显示「等驱动确认（硬件错误）…」、把驱动硬件日志 `ftErlog.log` 翻成中文写进工具日志、扫描等待三条规矩（报错不再空等 / 90 秒无事件判卡死 / 错误框最多等 10 分钟）—— 详见 [`notes/11-驱动异常与卡死防护.md`](notes/11-驱动异常与卡死防护.md) |
