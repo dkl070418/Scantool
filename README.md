@@ -7,7 +7,7 @@
 
 | | |
 |---|---|
-| 版本 | **v1.1.2**（2026-12-04） |
+| 版本 | **v1.1.2**（2026-12-04，已发布）｜开发中 **v1.1.3**：A3 大页内存保护（LAA 4 GB + 大页自动落盘 + 存图失败不静默丢页 + 看门狗补漏），见 [`notes/12`](notes/12-A3大页内存缓冲OOM与看门狗漏洞.md) |
 | 下载 | [Releases → v1.1.2](https://github.com/dkl070418/Scantool/releases/tag/v1.1.2)：`ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用）或单文件 `ScandTool-v1.1.2.exe`（536,576 B，需与 template/config 一起用） |
 | 便携包 | `dist\ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用，含 README.txt；配置目录全在 exe 旁） |
 | 运行环境 | Windows 7+ / x86（64 位系统照跑）+ **PaperStream IP (TWAIN) 驱动**；不需要 ScandAll PRO |

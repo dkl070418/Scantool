@@ -65,5 +65,28 @@ $log | ForEach-Object { Write-Output $_ }
 if ($code -ne 0) { throw "build failed (exit $code)" }
 if (-not (Test-Path $out)) { throw 'build produced no output' }
 
+# 32-bit exe: set LARGE_ADDRESS_AWARE (IMAGE_FILE_LARGE_ADDRESS_AWARE, 0x0020 in DllCharacteristics)
+# so the process gets 4 GB of user address space on 64-bit Windows instead of 2 GB.
+# Needed because "memory buffer" holds tens of MB per page (A3@300 TIFF ~20 MB, DIB 52 MB);
+# without it GDI+ throws "A generic error occurred" once the 2 GB space fragments.
+# (tools\set-laa.py does the same thing; this keeps build.ps1 self-contained.)
+function Set-Laa([string]$path) {
+  $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+  try {
+    $br = New-Object System.IO.BinaryReader($fs)
+    $fs.Position = 0x3C
+    $pe = $br.ReadInt32()
+    $fs.Position = $pe + 0x16
+    $chars = $br.ReadUInt16()
+    if (($chars -band 0x0020) -ne 0) { Write-Output 'LAA: already set'; return }
+    $fs.Position = $pe + 0x16
+    $bw = New-Object System.IO.BinaryWriter($fs)
+    $bw.Write([uint16]($chars -bor 0x0020))
+    $bw.Flush()
+    Write-Output 'LAA: set (4 GB address space)'
+  } finally { $fs.Close() }
+}
+Set-Laa $out
+
 $i = Get-Item $out
 Write-Output ("build OK: {0}  {1:N0} bytes  {2:yyyy-MM-dd HH:mm:ss}" -f $i.Name, $i.Length, $i.LastWriteTime)

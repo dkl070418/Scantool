@@ -101,6 +101,18 @@ v1.1.2 的三条规矩（`TwainEngine.BatchScanOnce`）在这台机器上**一�
 | **C** | 内存缓冲按页面积自动降级：A3/300 这类大页直接溢出到磁盘（或缓冲上限 256 → 128） | 约 15 行 | 低 |
 | **D** | TIFF 编码失败不静默丢页：当页改走磁盘 JPEG（省一次 52 MB Bitmap 复制），批次小结明确报「N 页存图失败」 | 约 30 行 | 中低 |
 
+### 2026-12-04 10:40 已全部实现（v1.1.3，未发布）
+
+| | 落地内容 | 验证 |
+|---|---|---|
+| **A** | `tools\build.ps1` 增加 `Set-Laa`（PowerShell 直接改 PE `DllCharacteristics` bit 0x20，不再依赖 python），每次编译自动打；本次 exe 已打上 | 新增 `--selftest memlimit`：地址空间上界 **0xFFFEFFFF（4 GB）**，实测可申请 **2688 MB**（打 LAA 前约 1.7 GB 就停） |
+| **B** | 看门狗四条规矩（阈值定稿）：①`TransferError` 后 8 秒不收尾 → 抛 `ScanWedgedException`；②无框无事件 90 秒；③**出现过错误框、关掉后 3 分钟没数据** → 判卡死（12-04 卡死的精确特征）；④兜底：有框但 20 分钟没数据；⑤整批 10 分钟一页没收到。进度框不再豁免 | 编译通过；`--selftest waitdlg` PASS；真机场景待复现（需要驱动再次卡住） |
+| **C** | `TwainScanner.SpillAreaThreshold`（默认 12 Mpx，`config.ini` 的 `PostMemSpillMpx` 可调）：内存缓冲模式下超过阈值的页**不进内存**，直接落磁盘 TIFF。A4@300(8.7 Mpx)、A3@200(8.6 Mpx) 仍走内存；A3@300(17.4 Mpx) 自动落盘 | 日志会打 `大页 4961×3508（17.4 Mpx）→ 本页改走磁盘 TIFF`；`--selftest archive` PASS |
+| **D** | `SaveDib` 改为「失败→GC 后重试→再失败→直接写 JPEG（单代）→再失败才计数」；`SaveDib` 返回实际路径由 `onData` 统一回调（避免重复归档）；`Archiver.Flush` 按来源文件定后缀（降级页不会被命名成 `.tif`）；`FinishLosslessPage` 对"已是 JPEG"的降级页跳过重复编码；批次小结明确报「⚠ 本批有 N 页没能存下来…需要补扫」 | `--selftest archive` PASS（含 .tif/.jpg 混合命名） |
+
+自检结果（2026-12-04 10:40，exe 540,672 B）：`archive` / `membuf 40` / `hwlog` / `waitdlg` / `memlimit` **五项全 PASS**。
+
+
 ## 六、在修好之前的使用口径
 
 - **A3 + 300dpi**：关掉「无损中间件」和「内存缓冲」（对照批已验证 132 页无异常，约 1.8 秒/页）

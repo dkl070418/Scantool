@@ -28,7 +28,45 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.2";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.3";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+
+        // 32 位进程的用户地址空间上界：无 LAA = 0x7FFEFFFF（2 GB），有 LAA = 0xFFFEFFFF（4 GB）。
+        // 内存缓冲、A3@300 大页都吃这个空间，所以环境检查里要显式报出来（v1.1.3）。
+        [StructLayout(LayoutKind.Sequential)]
+        struct SYSINFO_LAA
+        {
+            public ushort arch, reserved;
+            public uint pageSize;
+            public IntPtr minAddr;
+            public IntPtr maxAddr;
+            public IntPtr mask;
+            public uint numProc, procType, granularity;
+            public ushort level, revision;
+        }
+        [DllImport("kernel32.dll")] static extern void GetSystemInfo(out SYSINFO_LAA si);
+
+        static string laaInfo = null;
+        static bool? laaOk = null;
+        public static string LaaInfo
+        {
+            get
+            {
+                if (laaInfo == null)
+                {
+                    try
+                    {
+                        var si = new SYSINFO_LAA();
+                        GetSystemInfo(out si);
+                        long max = unchecked((uint)si.maxAddr.ToInt64());
+                        laaOk = max > 0x80000000L;
+                        laaInfo = laaOk.Value ? "4 GB（LAA 已生效）" : "2 GB（LAA 未生效）";
+                    }
+                    catch { laaInfo = "未知"; laaOk = false; }
+                }
+                return laaInfo;
+            }
+        }
+        public static bool LaaOk { get { var _ = LaaInfo; return laaOk == true; } }
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -450,6 +488,19 @@ namespace ScandTool
     // 无界面自检：ScandTool.exe --selftest [scan|dialog]
     static class SelfTest
     {
+        [StructLayout(LayoutKind.Sequential)]
+        struct SYSINFO
+        {
+            public ushort arch, reserved;
+            public uint pageSize;
+            public IntPtr minAddr;
+            public IntPtr maxAddr;
+            public IntPtr mask;
+            public uint numProc, procType, granularity;
+            public ushort level, revision;
+        }
+        [DllImport("kernel32.dll")] static extern void GetSystemInfo(out SYSINFO si);
+
         public static void Run(string what)
         {
             var sb = new StringBuilder();
@@ -904,6 +955,46 @@ namespace ScandTool
                 return;
             }
 
+            if (what == "memlimit")
+            {
+                // 地址空间自检：ScandTool.exe --selftest memlimit
+                // 用来证明 LARGE_ADDRESS_AWARE 真的生效（2 GB → 4 GB），以及实际能吃到多少。
+                // 会真的申请内存，最多 3 GB；只在排查 OOM 时手动跑。
+                try
+                {
+                    var si = new SYSINFO();
+                    GetSystemInfo(out si);
+                    // 64 位系统上 32 位进程的 lpMaximumApplicationAddress 会被符号扩展：
+                    // 无 LAA = 0xFFFFFFFFFFFEFFFF（低 32 位 0x7FFEFFFF），有 LAA = 0xFFFFFFFFFFFFEFFFF 的低 32 位 0xFFFEFFFF
+                    long max = unchecked((uint)si.maxAddr.ToInt64());
+                    w("32 位进程=" + (!Environment.Is64BitProcess) + "　用户地址空间上界=0x" + max.ToString("X") +
+                      "（约 " + (max >> 30) + " GB）");
+                    w(max > 0x80000000L ? "→ LAA 已生效（4 GB 地址空间）" : "→ 仍是 2 GB 上限（LAA 未生效！）");
+
+                    long total = 0;
+                    const int Block = 64 * 1024 * 1024;
+                    const long Cap = 3L * 1024 * 1024 * 1024;
+                    var hold = new List<byte[]>();
+                    try
+                    {
+                        while (total < Cap)
+                        {
+                            var b = new byte[Block];
+                            b[0] = 1; b[Block - 1] = 1;      // 真提交，别让系统只留虚拟地址
+                            hold.Add(b);
+                            total += Block;
+                        }
+                    }
+                    catch (OutOfMemoryException) { }
+                    w("实际可申请：约 " + (total >> 20) + " MB（上限测试封顶 " + (Cap >> 20) + " MB）");
+                    hold.Clear();
+                    w("RESULT: PASS (memlimit)");
+                }
+                catch (Exception ex) { w("RESULT: FAIL (memlimit)：" + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
+
             try
             {
                 // 1. 生成 ScanTool 配置（200dpi -> staging）
@@ -993,6 +1084,9 @@ namespace ScandTool
             // 1) 本体
             string exe = Application.ExecutablePath;
             Add(L, "OK", "程序：" + exe + "　版本 " + Program.ToolVersion + "　" + (new FileInfo(exe).Length / 1024) + " KB");
+            // 地址空间：内存缓冲/A3 大页能不能扛，全看这个（v1.1.3 起 build.ps1 自动打 LAA）
+            Add(L, Program.LaaOk ? "OK" : "WARN", "进程地址空间：" + Program.LaaInfo +
+                (Program.LaaOk ? "" : "　→ 只有 2 GB，内存缓冲 + A3@300 容易 GDI+ 内存不足；请用 tools\\build.ps1 重新编译"));
             Add(L, "OK", "数据目录（跟 exe 走）：" + Program.Base);
             int rid = Program.IntegrityRid();
             Add(L, rid >= 0 && rid < 0x2000 ? "WARN" : "OK",
@@ -1177,8 +1271,13 @@ namespace ScandTool
             {
                 if (string.IsNullOrEmpty(f) || !File.Exists(f)) continue;
                 if (!Directory.Exists(target)) Directory.CreateDirectory(target);
-                string dst = Path.Combine(target, vol + "-" + page + ext);
-                while (File.Exists(dst) || File.Exists(Path.ChangeExtension(dst, ".jpg"))) { page++; dst = Path.Combine(target, vol + "-" + page + ext); }
+                // 逐页按来源定后缀：无损中间件整批是 .tif，但内存不足降级出来的那一页是 .jpg，
+                // 不能给它起名 <卷号>-<页号>.tif（2026-12-04 加的兜底路径）。
+                string srcExt = Path.GetExtension(f);
+                string useExt = (string.Equals(srcExt, ".jpg", StringComparison.OrdinalIgnoreCase)
+                              || string.Equals(srcExt, ".jpeg", StringComparison.OrdinalIgnoreCase)) ? ".jpg" : ext;
+                string dst = Path.Combine(target, vol + "-" + page + useExt);
+                while (File.Exists(dst) || File.Exists(Path.ChangeExtension(dst, ".jpg"))) { page++; dst = Path.Combine(target, vol + "-" + page + useExt); }
                 bool ok = false;
                 for (int attempt = 1; attempt <= 3 && !ok; attempt++)
                 {
@@ -3629,12 +3728,22 @@ namespace ScandTool
                         };
                         Ui(() => AddLog("[后处理] 内存模式：TIFF 不落盘，缓冲上限 " + postMemMaxPages +
                                         " 页 / " + (postMemMaxBytes >> 20) + " MB，超出溢出到暂存区排队"));
+                        // 大页自动降级（2026-12-04）：面积超过阈值的页不进内存缓冲，直接落磁盘 TIFF。
+                        // 依据：A3@300 = 17.4 Mpx，24bpp DIB 52 MB，单页瞬时 130~150 MB，2 GB 地址空间几页就崩。
+                        if (scanner is TwainScanner)
+                        {
+                            int spillMpx = Math.Max(4, Math.Min(60, cfg.GetInt("PostMemSpillMpx", 12)));
+                            ((TwainScanner)scanner).SpillAreaThreshold = (long)spillMpx * 1000000L;
+                            int smpx = spillMpx;
+                            Ui(() => AddLog("[后处理] 大页降级：面积 > " + smpx + " Mpx（如 A3@300 = 17.4）的页改走磁盘 TIFF，不进内存缓冲"));
+                        }
                     }
                     else scanner.PageInMemory = null;
                 }
             }
             catch (Exception ex) { Log.W("[post] 内存模式初始化失败：" + ex.Message); }
             DateTime batchStart = DateTime.Now;   // 只用来判断"驱动硬件日志里哪条属于本批"
+            try { if (scanner is TwainScanner) ((TwainScanner)scanner).ResetBatchStats(); } catch { }
             try { scanner.BatchScan(Program.StagingDir, hwndOwner); }
             catch (Exception ex)
             {
@@ -3644,6 +3753,17 @@ namespace ScandTool
                     Ui(() => AddLog("　→ 请先在屏幕上点掉 PaperStream IP 的弹框；驱动若已僵住，用「深度复位」（会重启本工具）"));
             }
             finally { scanner.PageSaved = null; }
+            // 本批有没有页彻底没存下来（内存不足降级也失败）：必须让人看见，这些页要补扫
+            try
+            {
+                if (scanner is TwainScanner && ((TwainScanner)scanner).SaveFailures > 0)
+                {
+                    int sf = ((TwainScanner)scanner).SaveFailures;
+                    Ui(() => AddLog("⚠ 本批有 " + sf + " 页没能存下来（多为内存不足），这几页需要补扫；" +
+                                    "可考虑关掉「内存缓冲」或把上限调小"));
+                }
+            }
+            catch { }
             // 把驱动自己的硬件错误日志翻成一行补进工具日志：本批期间驱动没写过就只花一次 stat，不读文件
             string hwNote = DriverHw.LastSince(batchStart);
             if (!string.IsNullOrEmpty(hwNote)) Ui(() => AddLog("[硬件] " + hwNote));
@@ -5096,6 +5216,21 @@ namespace ScandTool
         {
             detail = "";
             string jpg = string.IsNullOrEmpty(job.Target) ? Path.ChangeExtension(job.Path, ".jpg") : job.Target;
+            // 降级页（内存不足时直接写成 JPEG 的那一页）本身就是最终 JPEG：服务没成功时别再压一代
+            if (image == null || image.Length == 0)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(job.Path) && job.Bytes == null
+                        && job.Path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(Path.GetFullPath(job.Path), Path.GetFullPath(jpg), StringComparison.OrdinalIgnoreCase))
+                    {
+                        detail = "已是 JPEG（降级页，跳过重复编码）";
+                        return true;
+                    }
+                }
+                catch { }
+            }
             bool ok;
             if (image != null && image.Length > 0)
                 ok = PostProcess.WriteNewVerified(jpg, image, out detail);

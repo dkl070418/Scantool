@@ -299,12 +299,13 @@ namespace ScandTool
                         idle.Restart();
                         seq++;
                         string path = Path.Combine(tmpFolder, seq.ToString("0000") + (LosslessStaging ? ".tif" : ".jpg"));
-                        SaveDib(e.NativeData, path);
-                        Log.W("[twain] 收到第 " + seq + " 页 → " + Path.GetFileName(path));
+                        string saved = SaveDib(e.NativeData, path);
+                        if (saved == null) { Log.W("[twain] 第 " + seq + " 页没存下来，继续扫下一页（这一页要补扫）"); return; }
+                        Log.W("[twain] 收到第 " + seq + " 页 → " + Path.GetFileName(saved));
                         // 通知上层：这一页已经完整落盘，可以归档了（边扫边归档）。
                         // 回调里若抛异常，绝不能让它冒到驱动线程里，否则整批扫描会被打断。
                         var cb = PageSaved;
-                        if (cb != null) { try { cb(path); } catch (Exception ex) { Log.W("[twain] 归档回调异常（已吞掉，继续扫）：" + ex.Message); } }
+                        if (cb != null) { try { cb(saved); } catch (Exception ex) { Log.W("[twain] 归档回调异常（已吞掉，继续扫）：" + ex.Message); } }
                     }
                     catch (Exception ex) { Log.W("[twain] 存图失败：" + ex.Message); }
                 };
@@ -322,15 +323,19 @@ namespace ScandTool
                 srcEnabled = true;
                 Log.W("[twain] 已启用扫描仪（NoUI）");
 
-                // 等待本批结束。三条规矩（2026-12-03 拆机实测后定）：
-                //   1) 驱动报错（TransferError）不能只记一笔就接着空等 —— 它可能既不收尾也不再来事件，
-                //      界面就永远停在"扫描中"，这正是拆机时遇到的"停不了也继续不了"；
-                //   2) 屏幕上有驱动框时算"在等人点框"，不算卡死：续扫提示（完成）可以等很久，
-                //      硬件错误框（确定）最多等 10 分钟，超了放弃本批，别把工具挂死；
-                //   3) 没有任何事件、也没有框，90 秒就判卡死（原来是 30 分钟，还要自动重试一次，最长能挂一小时）。
+                // 等待本批结束。四条规矩（2026-12-03 定前两条，2026-12-04 A3 那次卡死补后两条）：
+                //   1) 驱动报错（TransferError）不能只记一笔就接着空等 —— 它可能既不收尾也不再来事件；
+                //   2) 屏幕上没有任何驱动框、也没有事件 → 90 秒判卡死；
+                //   3) 出现过错误框、又被关掉之后 3 分钟没有任何数据 → 判卡死。
+                //      这是 2026-12-04 那次卡死的精确特征：错误框 10:22:26 被点掉，之后 8 分钟一行日志都没有；
+                //   4) 兜底：屏幕上有框（含「正在扫描」进度框）但 20 分钟没有任何数据 → 放弃本批。
+                //      阈值故意给得宽：正常"等操作员续纸"也可能好几分钟，不能一有框就判死。
                 var dlgCheck = Stopwatch.StartNew();
                 var errSince = Stopwatch.StartNew();
+                var batchSw = Stopwatch.StartNew();
                 bool dlgVisible = false, errVisible = false, abortHandled = false;
+                bool sawErrBox = false;
+                var errBoxClosedAt = DateTime.MinValue;
                 while (!done)
                 {
                     Application.DoEvents();
@@ -346,8 +351,8 @@ namespace ScandTool
                         else if (!dlg && dlgVisible) { dlgVisible = false; idle.Restart(); }   // 框关了，重新计闲置
 
                         bool eb = DriverWait.ErrorBoxCount > 0;
-                        if (eb && !errVisible) { errVisible = true; errSince.Restart(); }
-                        else if (!eb) errVisible = false;
+                        if (eb && !errVisible) { errVisible = true; errSince.Restart(); sawErrBox = true; }
+                        else if (!eb && errVisible) { errVisible = false; errBoxClosedAt = DateTime.Now; }
                     }
 
                     if (aborted && !abortHandled)
@@ -366,8 +371,14 @@ namespace ScandTool
 
                     if (!dlgVisible && idle.Elapsed.TotalSeconds >= 90)
                         throw new ScanWedgedException("驱动 90 秒没有任何事件（屏幕也没有提示框），判定卡死（已收 " + seq + " 页）");
-                    if (errVisible && errSince.Elapsed.TotalSeconds >= 600)
-                        throw new ScanWedgedException("驱动错误框 10 分钟无人处理，放弃本批（已收 " + seq + " 页）：请点掉扫描仪侧的弹框，或用「深度复位」");
+                    if (sawErrBox && errBoxClosedAt != DateTime.MinValue && idle.Elapsed.TotalSeconds >= 180)
+                        throw new ScanWedgedException("驱动错误提示框已关闭，但之后 3 分钟没有任何数据，判定卡死（已收 " + seq +
+                                                      " 页）：请在 PaperStream IP 的「正在扫描」框里点「取消」，或用「深度复位」");
+                    if (dlgVisible && idle.Elapsed.TotalSeconds >= 1200)
+                        throw new ScanWedgedException("屏幕上的驱动提示框已存在 20 分钟且没有任何数据，放弃本批（已收 " + seq +
+                                                      " 页）：请点掉扫描仪侧的弹框，或用「深度复位」");
+                    if (seq == 0 && batchSw.Elapsed.TotalMinutes >= 10)
+                        throw new ScanWedgedException("10 分钟一页都没收到，判定卡死：请确认纸道里有纸、扫描仪已就绪，或用「深度复位」");
                 }
                 if (done) Log.W("[twain] 驱动已结束本批，共 " + seq + " 页");
             }
@@ -434,9 +445,48 @@ namespace ScandTool
         }
 
         // ---------------- 取图：DIB → JPEG（或无损 TIFF） ----------------
-        void SaveDib(IntPtr dib, string path)
+        // 大页自动降级：内存缓冲模式下，页面面积超过这个值（像素数）就不进内存，改走磁盘 TIFF。
+        // 依据 2026-12-04 实测：A3@300 = 4961×3508 = 17.4 Mpx，24bpp DIB 就 52 MB，
+        // 加上 Bitmap 副本和 TIFF 字节，单页瞬时 130~150 MB；32 位进程（2 GB）连几页就 GDI+ OOM。
+        // 12 Mpx 的门槛让 A4@300(8.7 Mpx)、A3@200(8.6 Mpx) 仍走内存，A3@300 及以上自动落盘。
+        public long SpillAreaThreshold = 12000000;
+        public int SaveFailures;              // 本批彻底没存下来的页数（给上层汇总用）
+        bool spillLogged;                     // 大页降级每批只记一行日志（不然 100 页刷 100 行）
+
+        // 每批开始时清掉统计（DoScanCore 调）
+        public void ResetBatchStats() { SaveFailures = 0; spillLogged = false; }
+
+        // 返回实际写成的文件路径（正常 = path；内存不足降级 = 同名 .jpg；彻底失败 = null）。
+        // 注意：这里不回调 PageSaved —— 由 onData 统一用返回的路径回调，避免同一页被归档两次。
+        string SaveDib(IntPtr dib, string path)
         {
-            if (dib == IntPtr.Zero) { Log.W("[twain] 收到的图像数据为空"); return; }
+            if (dib == IntPtr.Zero) { Log.W("[twain] 收到的图像数据为空"); return null; }
+            try { SaveDibCore(dib, path); return path; }
+            catch (Exception ex) { Log.W("[twain] 存图失败（第 1 次）：" + ex.Message + "　→ 回收内存后重试"); }
+
+            // 重试一次：先强制回收，把大对象堆腾出来（GDI+ 的「一般性错误」基本都是这个原因）
+            try { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); } catch { }
+            try { SaveDibCore(dib, path); return path; }
+            catch (Exception ex) { Log.W("[twain] 存图失败（重试仍失败）：" + ex.Message); }
+
+            // 最后兜底：直接写 JPEG（少一次大块内存复制），至少别把这一页丢掉
+            try
+            {
+                string jpg = Path.ChangeExtension(path, ".jpg");
+                WriteJpeg(dib, jpg);
+                Log.W("[twain] ⚠ 本页降级为 JPEG（单代压缩）：" + Path.GetFileName(jpg));
+                return jpg;
+            }
+            catch (Exception ex3)
+            {
+                SaveFailures++;
+                Log.W("[twain] ✗ 本页没存下来（需要补扫）：" + Path.GetFileName(path) + "　" + ex3.Message);
+                return null;
+            }
+        }
+
+        void SaveDibCore(IntPtr dib, string path)
+        {
             using (var bmp = DibToBitmap(dib))
             {
                 if (LosslessStaging)
@@ -444,6 +494,20 @@ namespace ScandTool
                     // 无损中间件：存 TIFF（LZW 压缩），交给后处理服务一次性编码成 JPEG。
                     // 这样最终那张 JPEG 只压一代（GDI+ 出 JPEG 会先抽成 4:2:0，服务端再 444 也补不回来）。
                     var tif = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Tiff.Guid);
+                    bool bigPage = (long)bmp.Width * bmp.Height > SpillAreaThreshold;
+                    if (BufferInMemory && bigPage)
+                    {
+                        // 大页：不进内存缓冲，落成磁盘 TIFF（省掉 MemoryStream + ToArray 两份大块内存）
+                        if (!spillLogged)
+                        {
+                            spillLogged = true;
+                            Log.W("[twain] 大页 " + bmp.Width + "×" + bmp.Height + "（" +
+                                  ((double)bmp.Width * bmp.Height / 1000000.0).ToString("0.0") +
+                                  " Mpx）→ 本页起改走磁盘 TIFF，不占内存缓冲（每批只提示一次）");
+                        }
+                        SaveTiff(bmp, tif, path);
+                        return;
+                    }
                     if (BufferInMemory)
                     {
                         // 内存模式：编码到内存，不落盘（后处理直接发字节；失败时本地编码保底）
@@ -464,22 +528,38 @@ namespace ScandTool
                         if (cb != null) { try { cb(bytes, dpi); } catch (Exception ex) { Log.W("[twain] 内存页回调异常：" + ex.Message); } }
                         return;
                     }
-                    using (var ep = new EncoderParameters(1))
-                    {
-                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression,
-                                                           (long)EncoderValue.CompressionLZW);
-                        bmp.Save(path, tif, ep);
-                    }
+                    SaveTiff(bmp, tif, path);
                     return;
                 }
-                int q = 40 + (jpegQuality - 1) * 9;               // 1..7 → 40..94
-                var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-                using (var ep2 = new EncoderParameters(1))
-                {
-                    ep2.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
-                    bmp.Save(path, codec, ep2);
-                }
+                SaveJpeg(bmp, path);
             }
+        }
+
+        static void SaveTiff(Bitmap bmp, ImageCodecInfo tif, string path)
+        {
+            using (var ep = new EncoderParameters(1))
+            {
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression,
+                                                   (long)EncoderValue.CompressionLZW);
+                bmp.Save(path, tif, ep);
+            }
+        }
+
+        void SaveJpeg(Bitmap bmp, string path)
+        {
+            int q = 40 + (jpegQuality - 1) * 9;               // 1..7 → 40..94
+            var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            using (var ep2 = new EncoderParameters(1))
+            {
+                ep2.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                bmp.Save(path, codec, ep2);
+            }
+        }
+
+        // 兜底用：从 DIB 直接写 JPEG（不经过 LosslessStaging/内存缓冲那两条分支）
+        void WriteJpeg(IntPtr dib, string path)
+        {
+            using (var bmp = DibToBitmap(dib)) SaveJpeg(bmp, path);
         }
 
         static Bitmap DibToBitmap(IntPtr dib)
