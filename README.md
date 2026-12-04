@@ -3,6 +3,15 @@
 自研扫描前端，替代 ScandAll PRO 的命名功能，并解决"改参数要开对话框"的痛点。
 **完整技术细节、能力号映射、踩坑记录见 [`notes/00-总览与经验.md`](notes/00-总览与经验.md)。**
 
+## 当前版本
+
+| | |
+|---|---|
+| 版本 | **v1.1.2**（2026-12-04） |
+| 便携包 | `dist\ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用，含 README.txt；配置目录全在 exe 旁） |
+| 运行环境 | Windows 7+ / x86（64 位系统照跑）+ **PaperStream IP (TWAIN) 驱动**；不需要 ScandAll PRO |
+| 本轮新增 | 驱动异常防护：认出驱动的硬件错误框并显示「等驱动确认（硬件错误）…」、把驱动硬件日志 `ftErlog.log` 翻成中文写进工具日志、扫描等待三条规矩（报错不再空等 / 90 秒无事件判卡死 / 错误框最多等 10 分钟）—— 详见 [`notes/11-驱动异常与卡死防护.md`](notes/11-驱动异常与卡死防护.md) |
+
 ## 快速使用
 
 1. 关闭 ScandAll PRO（工具也会自动清理它）
@@ -75,7 +84,8 @@
 - **绝不修改正式配置**「普通扫描.ini/.dsi」，只用自己的 `ScanTool.*`
 - **中断不丢页**：卡纸/开盖/异常时，已生成到暂存区的页面照样归档
 - **不绑死驱动版本**：每次扫描都把 `.dsi` 的 `<version>`/`<scanner>` 同步成驱动实况，升级 PaperStream IP 后无需改模板或代码
-- 所有产物/日志/缓存都在 `H:\Software\Scand`，不占系统盘
+- **驱动报错不再无限挂**（v1.1.2）：硬件错误框会被识别并显示在按钮上，`ftErlog.log` 的硬件故障名翻成中文进日志；报错后 8 秒不收尾就结束本批，无事件 90 秒判卡死，错误框最多等 10 分钟
+- 所有产物/日志/缓存都在 exe 所在目录（本机是 `H:\Software\Scand`），不占系统盘
 
 ## 驱动版本
 
@@ -85,12 +95,17 @@
 ## 自检与自动化
 
 ```
-ScandTool.exe --selftest scan     # 无界面自检，结果写 logs\selftest.txt
-ScandTool.exe --selftest dialog   # 验证能打开驱动设置对话框
-powershell -File tools\build.ps1  # 重新编译（自动备份旧 exe）
-tools\ui-btn.ps1 -List            # 枚举按钮索引
-tools\ui-btn.ps1 -Index 7         # 按索引点按钮（当前 7 = 开始扫描）
-tools\ui-dump.ps1 -All            # 枚举窗口/控件（排查对话框用）
+ScandTool.exe --selftest archive   # 归档：命名规则/页号连续/撞名不覆盖/无损(.tif)命名（无需扫描仪）
+ScandTool.exe --selftest membuf 80 # 内存缓冲：页字节用完能被 GC 收回，不会越积越多
+ScandTool.exe --selftest hwlog     # 驱动硬件日志：能否取出本批那条并翻译，同时打印耗时
+ScandTool.exe --selftest waitdlg   # 驱动提示框：自造「PaperStream IP」假框，验证识别与点击
+ScandTool.exe --selftest scan      # 无界面自检，结果写 logs\selftest.txt
+ScandTool.exe --selftest dialog    # 验证能打开驱动设置对话框
+ScandTool.exe --envcheck           # 环境检查（驱动/DSM/数据源/模板/配置/目录/热键）
+powershell -File tools\build.ps1   # 重新编译（自动备份旧 exe）
+tools\ui-btn.ps1 -List             # 枚举按钮索引
+tools\ui-btn.ps1 -Index 7          # 按索引点按钮（当前 7 = 开始扫描）
+tools\ui-dump.ps1 -All             # 枚举窗口/控件（排查对话框用）
 ```
 
 ## 已知限制

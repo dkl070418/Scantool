@@ -28,7 +28,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.1";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.2";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
@@ -507,9 +507,45 @@ namespace ScandTool
                     }
                     else
                     {
-                        tifBytes = new byte[6 * 1024 * 1024];
-                        new Random(1).NextBytes(tifBytes);
-                        w("样本：合成 6 MB 数据（没找到真实页）");
+                        // 没找到真实页时，用合成图（A4 200dpi 白底 + 几条线）压成 TIFF。
+                        // 不能拿随机字节冒充：随机数据不是合法 TIFF，后面"本地编码兜底"必然失败，
+                        // 自检就变成假 FAIL（2026-12-04 扫完清空 E:\扫描专区 后踩到）。
+                        using (var bmp = new Bitmap(1654, 2339, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                        {
+                            using (var g = Graphics.FromImage(bmp))
+                            {
+                                g.Clear(Color.White);
+                                using (var pen = new Pen(Color.Black, 3))
+                                    for (int y = 200; y < 2200; y += 120) g.DrawLine(pen, 150, y, 1500, y + 40);
+                            }
+                            // 下半张铺噪声：白纸压出来的 TIFF 只有几十 KB，缓冲测试就没什么意义了。
+                            // 噪声让 LZW 压不动，得到几 MB 的页，才接近真实扫描（A4/200dpi ≈ 2~5.5 MB）。
+                            try
+                            {
+                                var rect = new Rectangle(0, 1169, 1654, 1170);
+                                var bd = bmp.LockBits(rect, ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                                try
+                                {
+                                    int n = Math.Abs(bd.Stride) * bd.Height;
+                                    var buf = new byte[n];
+                                    new Random(7).NextBytes(buf);
+                                    Marshal.Copy(buf, 0, bd.Scan0, n);
+                                }
+                                finally { bmp.UnlockBits(bd); }
+                            }
+                            catch { }
+                            try { bmp.SetResolution(200, 200); } catch { }
+                            using (var ms = new MemoryStream())
+                            {
+                                using (var ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Compression, (long)EncoderValue.CompressionLZW);
+                                    bmp.Save(ms, tifCodec, ep);
+                                }
+                                tifBytes = ms.ToArray();
+                            }
+                        }
+                        w("样本：合成 A4/200dpi 图 → TIFF " + (tifBytes.Length / 1024) + " KB（没找到真实页）");
                     }
 
                     long baseMem = GC.GetTotalMemory(true);
