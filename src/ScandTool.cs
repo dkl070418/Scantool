@@ -68,6 +68,33 @@ namespace ScandTool
         }
         public static bool LaaOk { get { var _ = LaaInfo; return laaOk == true; } }
 
+        // 纸张大小 → 驱动能力：4386 ICAP_SUPPORTEDSIZES + 4368 ICAP_ORIENTATION
+        //   A4 横向 = 4386=1(A4) + 4368=3(TWOR_LANDSCAPE)
+        // 依据 2026-12-04 在 PaperStream IP 里存的两个预设逐项比对：
+        //   FTS_EX000004（A4横向）与 FTS_EX000005（A4竖向）只差 cap4368（3 vs 0），其余差异与方向无关。
+        // PaperSize 取值：0=A3 1=A4竖向 2=长页 3=A4横向（2 仍是长页，旧配置不会被解释错）
+        public static void PaperCaps(int paperVal, out int supportedSize, out int orientation)
+        {
+            switch (paperVal)
+            {
+                case 1: supportedSize = 1; orientation = 0; break;      // A4 竖向
+                case 3: supportedSize = 1; orientation = 3; break;      // A4 横向
+                case 2: supportedSize = 0; orientation = 0; break;      // 长页（最大/自定义）
+                default: supportedSize = 11; orientation = 0; break;    // A3
+            }
+        }
+
+        public static string PaperName(int paperVal)
+        {
+            switch (paperVal)
+            {
+                case 1: return "A4竖向";
+                case 3: return "A4横向";
+                case 2: return "长页";
+                default: return "A3";
+            }
+        }
+
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
         static Program()
         {
@@ -951,6 +978,33 @@ namespace ScandTool
                     }
                 }
                 catch (Exception ex) { w("RESULT: FAIL (waitdlg)：" + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
+
+            if (what == "paper")
+            {
+                // 纸张映射自检：ScandTool.exe --selftest paper
+                // 只验证"界面选项 → config 值 → 驱动 cap"这条换算，不需要扫描仪。
+                try
+                {
+                    w("界面下拉（顺序）→ config PaperSize → 驱动 cap4386 / cap4368");
+                    var uiText = new[] { "A3", "A4竖向", "A4横向", "长页" };
+                    var uiVal = new[] { 0, 1, 3, 2 };
+                    for (int i = 0; i < uiText.Length; i++)
+                    {
+                        int size, orient;
+                        Program.PaperCaps(uiVal[i], out size, out orient);
+                        w("  [" + i + "] " + uiText[i] + " → PaperSize=" + uiVal[i] +
+                          " → 4386=" + size + " 4368=" + orient + "（" + Program.PaperName(uiVal[i]) + "）");
+                    }
+                    int s1, o1, s3, o3;
+                    Program.PaperCaps(1, out s1, out o1);
+                    Program.PaperCaps(3, out s3, out o3);
+                    bool ok = (s1 == 1 && o1 == 0) && (s3 == 1 && o3 == 3);
+                    w(ok ? "RESULT: PASS (paper)" : "RESULT: FAIL (paper)：A4竖向/A4横向 的 cap 组合不对");
+                }
+                catch (Exception ex) { w("RESULT: FAIL (paper)：" + ex.Message); }
                 finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
                 return;
             }
@@ -2477,7 +2531,13 @@ namespace ScandTool
         Panel pnlAdv;
 
         Label lblDpi, lblJpeg, lblWb, lblFeeder, lblBleachNow;
-        Label lblPaper; ComboBox cboPaper;          // 纸张大小：A3 / A4 / 长页（长页不做后处理）
+        Label lblPaper; ComboBox cboPaper;          // 纸张大小：A3 / A4竖向 / A4横向 / 长页（长页不做后处理）
+
+        // 纸张下拉顺序（A3 / A4竖向 / A4横向 / 长页）↔ config 里的 PaperSize 值。
+        // 值保持历史含义不变：0=A3 1=A4竖向 2=长页，新增 3=A4横向 —— 这样旧配置不会被解释成别的纸张。
+        static readonly int[] PaperMap = { 0, 1, 3, 2 };
+        static int PaperUiToVal(int uiIdx) { return PaperMap[Math.Max(0, Math.Min(PaperMap.Length - 1, uiIdx))]; }
+        static int PaperValToUi(int val) { for (int i = 0; i < PaperMap.Length; i++) if (PaperMap[i] == val) return i; return 0; }
         Label lblVersion;                           // 右下角版本号
         Label lblDrop, lblSmooth, lblSmoothHint;
         Label lblHoleFill, lblHoleMode;
@@ -2550,7 +2610,8 @@ namespace ScandTool
             lblPaper = new Label { Text = "纸张", Left = 14, Top = 26, AutoSize = true };
             g2.Controls.Add(lblPaper);
             cboPaper = new ComboBox { Left = 46, Top = 22, Width = 92, DropDownStyle = ComboBoxStyle.DropDownList };
-            cboPaper.Items.AddRange(new object[] { "A3", "A4", "长页" });
+            // 顺序固定为：A3 / A4竖向 / A4横向 / 长页；和 config 里 PaperSize 的换算见 PaperValToUi/PaperUiToVal
+            cboPaper.Items.AddRange(new object[] { "A3", "A4竖向", "A4横向", "长页" });
             cboPaper.SelectedIndexChanged += (s2, e2) => { if (!loading) SaveCfg(); };
             g2.Controls.Add(cboPaper);
             lblDpi = new Label { Text = "DPI", Left = 146, Top = 26, AutoSize = true };
@@ -2961,7 +3022,7 @@ namespace ScandTool
             string dpi = cfg.Get("Dpi", "200");
             if (!cboDpi.Items.Contains(dpi)) dpi = "200";
             cboDpi.SelectedItem = dpi;
-            cboPaper.SelectedIndex = Math.Max(0, Math.Min(2, cfg.GetInt("PaperSize", 0)));
+            cboPaper.SelectedIndex = PaperValToUi(cfg.GetInt("PaperSize", 0));
             chkMultiFeed.Checked = cfg.Get("MultiFeed", "0") == "1";
             chkContinue.Checked = cfg.Get("Continue", "0") == "1";
 
@@ -3248,7 +3309,7 @@ namespace ScandTool
             cfg.Set("PostScript", txtPostScript.Text.Trim());
             cfg.Set("PostTimeoutSec", ((int)numPostTimeout.Value).ToString());
             cfg.Set("Dpi", (string)cboDpi.SelectedItem ?? "200");
-            cfg.Set("PaperSize", Math.Max(0, cboPaper.SelectedIndex).ToString());
+            cfg.Set("PaperSize", PaperUiToVal(Math.Max(0, cboPaper.SelectedIndex)).ToString());
             cfg.Set("MultiFeed", chkMultiFeed.Checked ? "1" : "0");
             cfg.Set("Continue", chkContinue.Checked ? "1" : "0");
             cfg.Set("WbFollower", Math.Max(0, cboWb.SelectedIndex).ToString());
@@ -3857,10 +3918,15 @@ namespace ScandTool
                         dsi = SetCap(dsi, id, val.ToString());
                 }
             }
-            // 纸张尺寸 ICAP_SUPPORTEDSIZES(4386)：A3=11、A4=1、长页(最大/自定义)=0
-            int paperIdx = Math.Max(0, Math.Min(2, cfg.GetInt("PaperSize", 0)));
-            int paperVal = paperIdx == 1 ? 1 : (paperIdx == 2 ? 0 : 11);
-            dsi = SetCap(dsi, 4386, paperVal.ToString());
+            // 纸张：尺寸 ICAP_SUPPORTEDSIZES(4386) A3=11 / A4=1 / 长页(最大)=0；
+            //       方向 ICAP_ORIENTATION(4368) 0=竖向 / 3=横向（A4横向 = 4386=1 + 4368=3）
+            // 依据：2026-12-04 在 PaperStream 里存的两个预设 FTS_EX000004(A4横向) 与 FTS_EX000005(A4竖向)
+            //       逐项比对后，二者只差 cap4368（0 vs 3），其余差异都跟方向无关。
+            int paperVal = Math.Max(0, Math.Min(3, cfg.GetInt("PaperSize", 0)));
+            int pSize, pOrient;
+            Program.PaperCaps(paperVal, out pSize, out pOrient);
+            dsi = SetCap(dsi, 4386, pSize.ToString());
+            dsi = SetCap(dsi, 4368, pOrient.ToString());
             dsi = SetCap(dsi, 4376, dpi.ToString());
             dsi = SetCap(dsi, 4377, dpi.ToString());
 
@@ -3944,7 +4010,7 @@ namespace ScandTool
             else Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
 
             // 把实际写入的关键参数记到日志，便于核对
-            string[] ids = { "4352", "4386", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
+            string[] ids = { "4352", "4386", "4368", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
             var sb = new StringBuilder();
             foreach (var id in ids)
             {
@@ -3960,7 +4026,7 @@ namespace ScandTool
                   " 装订孔=" + (hole == 0 ? "禁用" : (hole == 1 ? "启用/白" : "启用/背景色")) + " 模式=" + (holeMode == 0 ? "标准" : "高级") +
                   " 空白页检测=" + (blank ? ("开/" + blankMm + "mm") : "关") + "  " + sb);
             Ui(() => AddLog("  实际写入：" + sb.ToString().Trim() + "　连续扫描=" + (cont ? "开" : "关") + "　白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) + "　进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面")) +
-                         "　纸张=" + (paperIdx == 1 ? "A4" : (paperIdx == 2 ? "长页" : "A3"))));
+                         "　纸张=" + Program.PaperName(paperVal)));
         }
 
         // 数组型能力（containerType=3）：重写 <item> 列表
