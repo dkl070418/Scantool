@@ -2864,7 +2864,6 @@ namespace ScandTool
             numBlankSens = new NumericUpDown { Left = 254, Top = 44, Width = 52, Minimum = -5, Maximum = 5, Value = -3 };
             numBlankSens.ValueChanged += (s, e) => SaveCfg();
             pBlank.Controls.Add(numBlankSens);
-            pBlank.Controls.Add(new Label { Text = "−5 ~ +5", Left = 310, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
             pnlAdv.Controls.Add(pBlank);
 
             var p5 = new GroupBox { Text = "维护", Width = 360, Height = 128, Margin = new Padding(0, 0, 0, 8) };
