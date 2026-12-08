@@ -28,7 +28,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.3";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.4";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // 32 位进程的用户地址空间上界：无 LAA = 0x7FFEFFFF（2 GB），有 LAA = 0xFFFEFFFF（4 GB）。
         // 内存缓冲、A3@300 大页都吃这个空间，所以环境检查里要显式报出来（v1.1.3）。
@@ -93,6 +93,31 @@ namespace ScandTool
                 case 2: return "长页";
                 default: return "A3";
             }
+        }
+
+        // 卷号校验（2026-12-08 起不再要求 7 位数字：任意内容都行）
+        // 只拦 Windows 文件名本身的硬限制，否则 Path.Combine / 建目录会直接抛异常。
+        public static bool ValidVolName(string vol, out string why)
+        {
+            why = "";
+            if (string.IsNullOrEmpty(vol)) { why = "卷号不能为空。"; return false; }
+            if (vol.Length > 64) { why = "卷号太长了（最多 64 个字符）。"; return false; }
+            var bad = new List<char>();
+            foreach (char c in vol)
+                if (c < 32 || "\\/:*?\"<>|".IndexOf(c) >= 0) bad.Add(c);
+            if (bad.Count > 0)
+            {
+                var parts = new List<string>();
+                foreach (var c in bad) { string s = "‘" + c + "’"; if (!parts.Contains(s)) parts.Add(s); }
+                why = "卷号里不能包含这些字符（Windows 文件名不允许）：" + string.Join(" ", parts.ToArray());
+                return false;
+            }
+            if (vol.EndsWith(".") || vol.EndsWith(" "))
+            {
+                why = "卷号不能以点或空格结尾（Windows 文件名限制）。";
+                return false;
+            }
+            return true;
         }
 
         // NTwain.dll 以嵌入资源随 exe 一起分发（单文件运行）：程序集解析失败时从内存加载它
@@ -982,6 +1007,36 @@ namespace ScandTool
                 return;
             }
 
+            if (what == "volname")
+            {
+                // 卷号校验自检：ScandTool.exe --selftest volname
+                // 2026-12-08 起卷号不再要求 7 位数字，只拦 Windows 文件名本身的非法字符。
+                try
+                {
+                    var ok = new[] { "1805960", "TEST-2026", "扫描2026A", "a b", "X", "2026_12-08 归档" };
+                    var bad = new[] { "", "a/b", "a\\b", "a?b", "a*b", "a|b", "a:b", "a\"b", "a<b", "a>b", "trail.", "trail ", new string('x', 65) };
+                    bool all = true;
+                    foreach (var s in ok)
+                    {
+                        string why;
+                        bool good = Program.ValidVolName(s, out why);
+                        if (!good) all = false;
+                        w("  应通过: 「" + s + "」→ " + (good ? "通过" : "被拦：" + why));
+                    }
+                    foreach (var s in bad)
+                    {
+                        string why;
+                        bool good = Program.ValidVolName(s, out why);
+                        if (good) all = false;
+                        w("  应拦截: 「" + (s.Length > 12 ? s.Substring(0, 12) + "…" : s) + "」→ " + (good ? "错误地通过" : "拦截：" + why));
+                    }
+                    w(all ? "RESULT: PASS (volname)" : "RESULT: FAIL (volname)：有判错的用例");
+                }
+                catch (Exception ex) { w("RESULT: FAIL (volname)：" + ex.Message); }
+                finally { File.WriteAllText(Path.Combine(Program.LogDir, "selftest.txt"), sb.ToString(), Encoding.UTF8); }
+                return;
+            }
+
             if (what == "paper")
             {
                 // 纸张映射自检：ScandTool.exe --selftest paper
@@ -1234,7 +1289,9 @@ namespace ScandTool
             if (cfg != null)
             {
                 string vol = cfg.Get("Volume", "1804341");
-                Add(L, Regex.IsMatch(vol, @"^\d{7}$") ? "OK" : "WARN", "当前卷号：" + vol + (Regex.IsMatch(vol, @"^\d{7}$") ? "" : "（不是 7 位数字，扫描前必须改）"));
+                string volWhy;
+                bool volOk = Program.ValidVolName(vol, out volWhy);
+                Add(L, volOk ? "OK" : "WARN", "当前卷号：" + vol + (volOk ? "" : "（" + volWhy + "）"));
                 string root = cfg.Get("OutRoot", @"E:\扫描专区");
                 Add(L, Writable(root) ? "OK" : "FAIL", "输出根目录：" + root + (Writable(root) ? "（可写）" : "（不可写/不存在，无法归档）"));
             }
@@ -2594,7 +2651,7 @@ namespace ScandTool
             // ---------- 目标 ----------
             var g1 = new GroupBox { Text = "目标", Left = 12, Top = 6, Width = 596, Height = 92 };
             g1.Controls.Add(new Label { Text = "卷号", Left = 16, Top = 26, AutoSize = true });
-            txtVolume = new TextBox { Left = 58, Top = 22, Width = 100, MaxLength = 7 };
+            txtVolume = new TextBox { Left = 58, Top = 22, Width = 100, MaxLength = 64 };   // 卷号不再限 7 位，最长 64 个字符
             g1.Controls.Add(txtVolume);
             g1.Controls.Add(new Label { Text = "起始页号", Left = 176, Top = 26, AutoSize = true });
             numPage = new NumericUpDown { Left = 246, Top = 22, Width = 80, Maximum = 9999999, Minimum = 1 };
@@ -2915,19 +2972,20 @@ namespace ScandTool
             txtHkVolume = new HotkeyBox { Left = 200, Top = 50, Width = 96 };
             p6.Controls.Add(txtHkVolume);
 
+            // 顺序（2026-12-08 按要求调整）：扫描/卷号 → 置顶/隐藏 → 启用/禁用（启用固定在左下角）
             p6.Controls.Add(new Label { Text = "置顶", Left = 14, Top = 80, AutoSize = true });
             txtHkFront = new HotkeyBox { Left = 52, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkFront);
-            p6.Controls.Add(new Label { Text = "启用", Left = 162, Top = 80, AutoSize = true });
-            txtHkEnable = new HotkeyBox { Left = 200, Top = 76, Width = 96 };
-            p6.Controls.Add(txtHkEnable);
-
-            p6.Controls.Add(new Label { Text = "禁用", Left = 14, Top = 106, AutoSize = true });
-            txtHkDisable = new HotkeyBox { Left = 52, Top = 102, Width = 96 };
-            p6.Controls.Add(txtHkDisable);
-            p6.Controls.Add(new Label { Text = "隐藏", Left = 162, Top = 106, AutoSize = true });
-            txtHkHide = new HotkeyBox { Left = 200, Top = 102, Width = 96 };
+            p6.Controls.Add(new Label { Text = "隐藏", Left = 162, Top = 80, AutoSize = true });
+            txtHkHide = new HotkeyBox { Left = 200, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkHide);
+
+            p6.Controls.Add(new Label { Text = "启用", Left = 14, Top = 106, AutoSize = true });
+            txtHkEnable = new HotkeyBox { Left = 52, Top = 102, Width = 96 };
+            p6.Controls.Add(txtHkEnable);
+            p6.Controls.Add(new Label { Text = "禁用", Left = 162, Top = 106, AutoSize = true });
+            txtHkDisable = new HotkeyBox { Left = 200, Top = 102, Width = 96 };
+            p6.Controls.Add(txtHkDisable);
 
             btnHkApply = new Button { Text = "应用", Left = 12, Top = 136, Width = 336, Height = 30 };
             p6.Controls.Add(btnHkApply);
@@ -3429,14 +3487,18 @@ namespace ScandTool
         void SuggestPageStart()
         {
             string v = txtVolume.Text.Trim();
-            if (!Regex.IsMatch(v, @"^\d{7}$")) return;
+            if (v.Length == 0) return;
+            string whyNot;
+            if (!Program.ValidVolName(v, out whyNot)) return;     // 含非法字符时不推算页号，避免建出奇怪的路径
             string dir = Path.Combine(RootDir, v);
+            // 页号从「卷号-页号.xxx」里取；卷号不再固定 7 位数字，所以按当前卷号做转义匹配
+            var pageRe = new Regex("^" + Regex.Escape(v) + @"-(\d+)$");
             int next = DefaultStartPage, count = 0, max = 0;
             if (Directory.Exists(dir))
             {
                 foreach (var f in Directory.GetFiles(dir))
                 {
-                    var m = Regex.Match(Path.GetFileNameWithoutExtension(f), @"^\d{7}-(\d+)$");
+                    var m = pageRe.Match(Path.GetFileNameWithoutExtension(f));
                     int n;
                     if (!m.Success || !int.TryParse(m.Groups[1].Value, out n)) continue;
                     count++; if (n > max) max = n;
@@ -3553,9 +3615,10 @@ namespace ScandTool
         {
             if (busy) return;
             string vol = txtVolume.Text.Trim();
-            if (!Regex.IsMatch(vol, @"^\d{7}$"))
+            string volWhy;
+            if (!Program.ValidVolName(vol, out volWhy))
             {
-                MessageBox.Show("卷号必须是 7 位数字。", "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(volWhy, "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 txtVolume.Focus(); return;
             }
             // 用热键改了卷号但焦点还在输入框里时，Leave 不会触发，页号会沿用旧卷的；
