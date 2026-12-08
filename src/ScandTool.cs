@@ -2486,6 +2486,8 @@ namespace ScandTool
         CheckBox chkMultiFeed, chkContinue;
         CheckBox chkMarginFix, chkPadding, chkHole, chkBlank, chkAutoFinish;
         NumericUpDown numPadMm, numBlankMm;
+        NumericUpDown numBlankSens;       // 40970 空白页检测·内容灵敏度（-5..+5，驱动「检测空白页 → 内容灵敏度」那一条）
+        Label lblBlankSens;
         NumericUpDown numCropMm;          // 41000 边缘裁剪·边距（FIX32，mm）
         Label lblCrop, lblCropHint;
         NumericUpDown numAutoFinishSec;   // 续扫提示自动完成的等待秒数（AutoFinishWait）
@@ -2856,6 +2858,13 @@ namespace ScandTool
             numBlankMm.ValueChanged += (s, e) => SaveCfg();
             pBlank.Controls.Add(numBlankMm);
             pBlank.Controls.Add(new Label { Text = "mm", Left = 146, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
+            // 40970：内容灵敏度（-5..+5，驱动「检测空白页 → 内容灵敏度」）。数值越大越容易判成"有内容"。
+            lblBlankSens = new Label { Text = "内容灵敏度", Left = 180, Top = 48, AutoSize = true };
+            pBlank.Controls.Add(lblBlankSens);
+            numBlankSens = new NumericUpDown { Left = 254, Top = 44, Width = 52, Minimum = -5, Maximum = 5, Value = -3 };
+            numBlankSens.ValueChanged += (s, e) => SaveCfg();
+            pBlank.Controls.Add(numBlankSens);
+            pBlank.Controls.Add(new Label { Text = "−5 ~ +5", Left = 310, Top = 48, AutoSize = true, ForeColor = Color.FromArgb(95, 95, 95) });
             pnlAdv.Controls.Add(pBlank);
 
             var p5 = new GroupBox { Text = "维护", Width = 360, Height = 128, Margin = new Padding(0, 0, 0, 8) };
@@ -2990,7 +2999,7 @@ namespace ScandTool
             cboSnap.Name = "cboSnap"; btnLoadFile.Name = "btnLoadFile"; btnLoadSnap.Name = "btnLoadSnap"; btnSaveSnap.Name = "btnSaveSnap";
             chkHkArm.Name = "chkHkArm"; txtHkHide.Name = "txtHkHide";
             chkMarginFix.Name = "chkMarginFix"; chkPadding.Name = "chkPadding"; numPadMm.Name = "numPadMm"; numCropMm.Name = "numCropMm";
-            chkHole.Name = "chkHole"; chkBlank.Name = "chkBlank"; chkAutoFinish.Name = "chkAutoFinish"; numBlankMm.Name = "numBlankMm"; numAutoFinishSec.Name = "numAutoFinishSec"; cboHoleFill.Name = "cboHoleFill"; cboHoleMode.Name = "cboHoleMode"; btnSoft.Name = "btnSoft"; pnlAdv.Name = "pnlAdv";
+            chkHole.Name = "chkHole"; chkBlank.Name = "chkBlank"; lblBlankSens.Name = "lblBlankSens"; numBlankSens.Name = "numBlankSens"; chkAutoFinish.Name = "chkAutoFinish"; numBlankMm.Name = "numBlankMm"; numAutoFinishSec.Name = "numAutoFinishSec"; cboHoleFill.Name = "cboHoleFill"; cboHoleMode.Name = "cboHoleMode"; btnSoft.Name = "btnSoft"; pnlAdv.Name = "pnlAdv";
 
             // 布局自检（递归：分组框/面板里的子控件也要检查是否越界）
             CheckLayout();
@@ -3041,6 +3050,7 @@ namespace ScandTool
             chkAutoFinish.Checked = cfg.Get("AutoFinish", "1") == "1";
             numAutoFinishSec.Value = Math.Max(0M, Math.Min(120M, cfg.GetInt("AutoFinishWait", 5)));
             numBlankMm.Value = Math.Max(0M, Math.Min(30M, cfg.GetInt("BlankMm", 4)));
+            numBlankSens.Value = Math.Max(-5M, Math.Min(5M, cfg.GetInt("BlankSens", -3)));
             if (cfg.Get("AutoMode", "0") == "1") SetMode(-1, false);
             else if (cfg.GetInt("TonePreset", 5) == 1) SetSoft(false);
                 else AddLog("漂白：" + (int)numHighlight.Value + "（手动）");
@@ -3201,6 +3211,7 @@ namespace ScandTool
                 gate(lblHoleMode, new[] { 41093 }, null); gate(cboHoleMode, new[] { 41093 }, "装订孔模式");
                 gate(chkBlank, new[] { 4404 }, "跳过空白页");
                 gate(lblBlankMm, new[] { 41085 }, null); gate(numBlankMm, new[] { 41085 }, "空白页判定边距");
+                gate(lblBlankSens, new[] { 40970 }, null); gate(numBlankSens, new[] { 40970 }, "空白页内容灵敏度");
                 gate(chkContinue, new[] { 41044 }, "连续扫描");
                 gate(btnWeak, new[] { 4362 }, null); gate(btnMid, new[] { 4362 }, null);
                 gate(btnStrong, new[] { 4362 }, null); gate(numHighlight, new[] { 4362 }, "漂白");
@@ -3327,6 +3338,7 @@ namespace ScandTool
             cfg.Set("AutoFinish", chkAutoFinish.Checked ? "1" : "0");
             cfg.Set("AutoFinishWait", ((int)numAutoFinishSec.Value).ToString());
             cfg.Set("BlankMm", ((int)numBlankMm.Value).ToString());
+            cfg.Set("BlankSens", ((int)numBlankSens.Value).ToString());
 
 
             cfg.Save();
@@ -3995,11 +4007,18 @@ namespace ScandTool
             dsi = SetCap(dsi, 33009, hole.ToString());
             dsi = SetCap(dsi, 41093, holeMode.ToString());
 
-            // 空白页检测：4404（-2=禁用 -1=启用）、41085 判定边距（整数毫米）
+            // 空白页检测：4404（-2=禁用 -1=启用）、41085 判定边距（整数毫米）、
+            // 40970 内容灵敏度（INT8，-5..+5；越大越容易判成"有内容"）。
+            // 依据 2026-12-08 用户在 PaperStream 里存的三个预设 FTS_EX000002(-5)/000006(0)/000012(5)：
+            // 三者逐项比对后只差 cap40970，取值正好是 -5 / 0 / +5。
             bool blank = chkBlank == null || chkBlank.Checked;
             int blankMm = numBlankMm == null ? 4 : (int)numBlankMm.Value;
+            int blankSens = numBlankSens == null ? -3 : (int)numBlankSens.Value;
+            if (blankSens < -5) blankSens = -5;
+            if (blankSens > 5) blankSens = 5;
             dsi = SetCap(dsi, 4404, blank ? "-1" : "-2");
             dsi = SetCap(dsi, 41085, blankMm.ToString());
+            dsi = SetCap(dsi, 40970, blankSens.ToString());
 
             if (scanner is TwainScanner)
             {
@@ -4010,7 +4029,7 @@ namespace ScandTool
             else Program.WriteProfile(Program.ProfileName + ".dsi", dsi, new UTF8Encoding(false));
 
             // 把实际写入的关键参数记到日志，便于核对
-            string[] ids = { "4352", "4386", "4368", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085" };
+            string[] ids = { "4352", "4386", "4368", "32817", "41044", "4362", "4376", "40995", "40985", "40960", "41061", "41021", "4115", "32818", "41024", "40996", "41000", "33009", "41093", "4404", "41085", "40970" };
             var sb = new StringBuilder();
             foreach (var id in ids)
             {
@@ -4024,7 +4043,7 @@ namespace ScandTool
                   " 进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面")) +
                   " 页边距修复=" + (marginFix ? "开" : "关") + " 填补=" + (padding ? "开" : "关") + "(" + padMm.ToString("0.0") + "mm = " + padWhole + "+" + padFrac + "/65536)" + " 裁切边距=" + cropMm.ToString("0.0") + "mm" +
                   " 装订孔=" + (hole == 0 ? "禁用" : (hole == 1 ? "启用/白" : "启用/背景色")) + " 模式=" + (holeMode == 0 ? "标准" : "高级") +
-                  " 空白页检测=" + (blank ? ("开/" + blankMm + "mm") : "关") + "  " + sb);
+                  " 空白页检测=" + (blank ? ("开/" + blankMm + "mm/灵敏度" + blankSens) : "关") + "  " + sb);
             Ui(() => AddLog("  实际写入：" + sb.ToString().Trim() + "　连续扫描=" + (cont ? "开" : "关") + "　白平衡=" + (wb == 0 ? "禁用" : (wb == 1 ? "启用" : "自动")) + "　进纸=" + (feeder == 0 ? "正面" : (feeder == 1 ? "背面" : "双面")) +
                          "　纸张=" + Program.PaperName(paperVal)));
         }
@@ -4349,6 +4368,7 @@ namespace ScandTool
                     var bl = I(4404);
                     if (bl != null && driverOk(4404) && chkBlank != null) chkBlank.Checked = bl.Value == -1;
                     setNum(41085, numBlankMm, "空白页判定边距");
+                    setNum(40970, numBlankSens, "空白页内容灵敏度");
                     setNum(4376, null, "");   // DPI 是下拉，单独处理
                     // DPI（下拉里没有就回退 200 并提示）
                     var dpi = I(4376);
