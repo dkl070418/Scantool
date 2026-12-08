@@ -5615,11 +5615,12 @@ namespace ScandTool
                 catch { }
             }
             WritePostPendingList();
+            // 2026-12-08：这里原来会弹「图像后处理小结」模态框，用户反馈它把整批的热键都卡住
+            // （框是模态的、而 busy 要等它关掉才复位，PgDn 就被"正在扫描，忽略"吞了）。
+            // 失败页本来就保留原图、不影响使用，改成只在日志里留一行醒目的记录。
             if (badN > 0)
-                MessageBox.Show("本批图像后处理有 " + badN + " 页没成功（成功 " + okN + " 页）。\r\n" +
-                                "失败页一律保留原图，归档文件都在，不影响使用。\r\n" +
-                                "详情见日志框，或点「测试连接」看服务是否正常。",
-                                "图像后处理小结", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AddLog("[后处理] ⚠ 有 " + badN + " 页没成功（成功 " + okN + " 页）——失败页保留原图，归档文件都在；" +
+                       "要排查点「测试连接」看服务是否正常");
         }
 
         void AddLog(string s)
