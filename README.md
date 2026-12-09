@@ -7,11 +7,11 @@
 
 | | |
 |---|---|
-| 版本 | **v1.1.2**（2026-12-04，已发布）｜开发中 **v1.1.3**：A3 大页内存保护（LAA 4 GB + 大页自动落盘 + 存图失败不静默丢页 + 看门狗补漏），见 [`notes/12`](notes/12-A3大页内存缓冲OOM与看门狗漏洞.md) |
-| 下载 | [Releases → v1.1.2](https://github.com/dkl070418/Scantool/releases/tag/v1.1.2)：`ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用）或单文件 `ScandTool-v1.1.2.exe`（536,576 B，需与 template/config 一起用） |
-| 便携包 | `dist\ScandTool-v1.1.2-portable.zip`（321,888 B，解压即用，含 README.txt；配置目录全在 exe 旁） |
+| 版本 | **v1.1.4**（2026-12-09，已发布）：A3 大页内存保护（LAA 4 GB + 大页自动落盘 + 存图失败不静默丢页 + 看门狗）、A4横向、空白页内容灵敏度、热键面板顺序调整、**卷号不再限 7 位数字** |
+| 下载 | [Releases → v1.1.4](https://github.com/dkl070418/Scantool/releases/tag/v1.1.4)：`ScandTool-v1.1.4-portable.zip`（325,209 B，解压即用）或单文件 `ScandTool-v1.1.4.exe`（545,280 B，需与 template/config 一起用） |
+| 便携包 | `dist\ScandTool-v1.1.4-portable.zip`（325,209 B，解压即用，含 README.txt；配置目录全在 exe 旁） |
 | 运行环境 | Windows 7+ / x86（64 位系统照跑）+ **PaperStream IP (TWAIN) 驱动**；不需要 ScandAll PRO |
-| 本轮新增 | 驱动异常防护：认出驱动的硬件错误框并显示「等驱动确认（硬件错误）…」、把驱动硬件日志 `ftErlog.log` 翻成中文写进工具日志、扫描等待三条规矩（报错不再空等 / 90 秒无事件判卡死 / 错误框最多等 10 分钟）—— 详见 [`notes/11-驱动异常与卡死防护.md`](notes/11-驱动异常与卡死防护.md) |
+| 本轮新增 | ①A3 大页内存保护：LAA 4 GB、大页（>12 Mpx）自动走磁盘、存图失败不静默丢页、扫描看门狗（[`notes/12`](notes/12-A3大页内存缓冲OOM与看门狗漏洞.md)）；②纸张新增 A4横向（[`notes/13`](notes/13-纸张A4横向.md)）；③空白页「内容灵敏度」cap 40970（[`notes/14`](notes/14-空白页内容灵敏度.md)）；④热键组顺序调整、卷号不再限 7 位 |
 
 ## 快速使用
 
