@@ -28,7 +28,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.5";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.6";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // 32 位进程的用户地址空间上界：无 LAA = 0x7FFEFFFF（2 GB），有 LAA = 0xFFFEFFFF（4 GB）。
         // 内存缓冲、A3@300 大页都吃这个空间，所以环境检查里要显式报出来（v1.1.3）。
@@ -3360,7 +3360,7 @@ namespace ScandTool
         {
             // 载入配置的过程中绝不能写盘：那时还有一半控件是默认值（比如 进纸来源 还是 -1），
             // 一旦写下去就会把配置文件里的好值改成默认值（历史上"每次都变回正面单面"就是这个原因）。
-            if (loading) return;
+            if (loading || IsDisposed) return;
             cfg.Set("Volume", txtVolume.Text.Trim());
             cfg.Set("OutRoot", txtOutRoot.Text.Trim());
             cfg.Set("Page", ((int)numPage.Value).ToString());
@@ -5645,6 +5645,17 @@ namespace ScandTool
         // 关窗口：后处理队列里还有页时问一句（退出后这些页就只保留原图了）
         void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
+            // 扫描同步跑在 UI 线程上（等待驱动时 DoEvents）。这时若让用户把窗口关掉，
+            // 扫描循环还会继续跑；等它收尾时窗体已经 Dispose，TextBox.Text 读出来全是空，
+            // 会把卷号/输出目录/后处理地址清空写回 config.ini（2026-12-16 实际发生）。
+            // 所以用户点 X 时先拦住；深度复位/系统关机等非用户关闭仍放行（SaveCfg 会跳过已 Dispose 的窗体）。
+            if (busy && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                MessageBox.Show("正在扫描，暂时不能关闭窗口。\n\n等这一批结束（或卡住时等自动超时）后再关；如果驱动卡死，请用「深度复位」。",
+                                "扫描工具", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             int left;
             lock (postLock) left = postQueue.Count;
             if (left > 0)
