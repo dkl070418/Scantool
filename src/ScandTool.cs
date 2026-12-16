@@ -28,7 +28,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.4";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.5";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // 32 位进程的用户地址空间上界：无 LAA = 0x7FFEFFFF（2 GB），有 LAA = 0xFFFEFFFF（4 GB）。
         // 内存缓冲、A3@300 大页都吃这个空间，所以环境检查里要显式报出来（v1.1.3）。

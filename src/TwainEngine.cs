@@ -52,6 +52,13 @@ namespace ScandTool
         public void Init()
         {
             if (session != null) return;
+            OpenSession();
+            var names = ListScanners(IntPtr.Zero);
+            Log.W("[twain] 数据源 " + names.Length + " 个：" + string.Join(" | ", names));
+        }
+
+        void OpenSession()
+        {
             var appId = TWIdentity.CreateFromAssembly(DataGroups.Image, typeof(TwainScanner).Assembly);
             var s = new TwainSession(appId);
             var rc = s.Open();
@@ -59,8 +66,36 @@ namespace ScandTool
             s.TransferError += (o, e) => Log.W("[twain] 传输错误：" + e.ReturnCode);
             session = s;
             Log.W("[twain] DSM 已打开（NTwain " + typeof(TwainSession).Assembly.GetName().Version + "）");
-            var names = ListScanners(IntPtr.Zero);
-            Log.W("[twain] 数据源 " + names.Length + " 个：" + string.Join(" | ", names));
+        }
+
+        // 扫描仪比程序晚开机时，DSM 里还是开机前建好的那份源列表（TWAIN DSM 只在 OPENDSM 时扫源目录）。
+        // 关掉再打开一次 DSM 会重新枚举，跟重启 ScandTool 等效。只在还没打开任何数据源时才做，
+        // 避免把正在用的驱动卸掉（fjictwin.dll 卸载竞态会崩 0xC0000005）。
+        bool TryReopenSession()
+        {
+            if (session == null) return false;
+            if (src != null || srcOpen)
+            {
+                Log.W("[twain] 数据源已打开，不重开 DSM（避免驱动卸载竞态）");
+                return false;
+            }
+            var rc = session.Close();
+            if (rc != ReturnCode.Success)
+            {
+                Log.W("[twain] 关闭 DSM 失败（" + rc + "），不重开");
+                return false;
+            }
+            session = null;
+            try
+            {
+                OpenSession();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.W("[twain] 重新打开 DSM 失败：" + ex.Message);
+                return false;
+            }
         }
 
         public void Exit()
@@ -156,25 +191,44 @@ namespace ScandTool
             return hit;
         }
 
-        public string[] ListScanners(IntPtr hwnd)
+        // 枚举数据源：0 台（或配置的那台不在）时重试一次；还是不行就关掉 DSM 再打开，重新扫一遍源目录。
+        // 这样「先开 ScandTool、后开扫描仪」时，不用重启程序也能认到扫描仪。
+        List<DataSource> EnumerateSources()
         {
-            for (int attempt = 1; attempt <= 2; attempt++)
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
                 try
                 {
-                    var names = FilteredSources().Select(x => x.Name).ToArray();
-                    if (names.Length > 0) return names;
-                    if (attempt == 1) { Log.W("[twain] 枚举到 0 台，400ms 后重试一次"); Thread.Sleep(400); }
-                    else return names;
+                    var list = FilteredSources();
+                    if (list.Count > 0 && (string.IsNullOrEmpty(wantedName) ||
+                        list.Any(x => string.Equals(x.Name, wantedName, StringComparison.OrdinalIgnoreCase))))
+                        return list;
+                    if (attempt == 1)
+                    {
+                        Log.W(list.Count == 0 ? "[twain] 枚举到 0 台，400ms 后重试一次"
+                                              : "[twain] 列表里没有配置的「" + wantedName + "」，400ms 后重试一次");
+                        Thread.Sleep(400);
+                    }
+                    else if (attempt == 2)
+                    {
+                        if (TryReopenSession())
+                            Log.W("[twain] 已重新打开 DSM（重新扫描数据源），再枚举一次");
+                    }
+                    else return list;
                 }
                 catch (Exception ex)
                 {
                     Log.W("[twain] 枚举数据源失败（第 " + attempt + " 次）：" + ex.Message);
-                    if (attempt == 2) return new string[0];
+                    if (attempt == 3) return new List<DataSource>();
                     Thread.Sleep(400);
                 }
             }
-            return new string[0];
+            return new List<DataSource>();
+        }
+
+        public string[] ListScanners(IntPtr hwnd)
+        {
+            return EnumerateSources().Select(x => x.Name).ToArray();
         }
 
         public void SetScannerName(string n) { wantedName = n ?? ""; }
@@ -182,7 +236,7 @@ namespace ScandTool
 
         DataSource PickSource()
         {
-            var all = FilteredSources();
+            var all = EnumerateSources();
             if (all.Count == 0) throw new Exception("枚举不到 TWAIN 数据源（驱动没装好、扫描仪没开机，或 ScannerFilter 把机器都过滤掉了）");
             DataSource pick = null;
             if (!string.IsNullOrEmpty(wantedName))
