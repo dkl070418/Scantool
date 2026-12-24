@@ -28,7 +28,7 @@ namespace ScandTool
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             @"ScandAllPRO\public_profiles");
         public const string ProfileName = "ScanTool";
-        public const string ToolVersion = "1.1.6";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
+        public const string ToolVersion = "1.1.7";            // 工具版本：能力快照会记录它，载入时用来提示版本差异
 
         // 32 位进程的用户地址空间上界：无 LAA = 0x7FFEFFFF（2 GB），有 LAA = 0xFFFEFFFF（4 GB）。
         // 内存缓冲、A3@300 大页都吃这个空间，所以环境检查里要显式报出来（v1.1.3）。
@@ -2083,7 +2083,7 @@ namespace ScandTool
             else if (low == "space") k = "Space";
             else if (low == "enter" || low == "return") k = "Return";
             else if (low == "break") k = "Pause";
-            else if (low == "screenlock" || low == "screen_lock" || low == "sleep") k = "Sleep";   // 老板键默认用 ScreenLock
+            else if (low == "screenlock" || low == "screen_lock" || low == "sleep") k = "Sleep";   // 前台键默认值用 ScreenLock
             else if (k.Length == 1 && k[0] >= '0' && k[0] <= '9') k = "D" + k;
             else if (k.Length == 1 && char.IsLetter(k[0])) k = k.ToUpperInvariant();
             Keys parsed;
@@ -2525,7 +2525,7 @@ namespace ScandTool
                 case Keys.Escape: return "Esc";
                 case Keys.Space: return "Space";
                 case Keys.Enter: return "Enter";
-                case Keys.Sleep: return "ScreenLock";       // 老板键：VK_SLEEP = 0x5F
+                case Keys.Sleep: return "ScreenLock";       // 前台键：VK_SLEEP = 0x5F
                 case Keys.Pause: return "Pause";
             }
             if (key >= Keys.D0 && key <= Keys.D9) return ((char)('0' + (key - Keys.D0))).ToString();
@@ -2972,11 +2972,11 @@ namespace ScandTool
             txtHkVolume = new HotkeyBox { Left = 200, Top = 50, Width = 96 };
             p6.Controls.Add(txtHkVolume);
 
-            // 顺序（2026-12-08 按要求调整）：扫描/卷号 → 置顶/隐藏 → 启用/禁用（启用固定在左下角）
+            // 顺序（2026-12-08 按要求调整）：扫描/卷号 → 置顶/前台 → 启用/禁用（启用固定在左下角）
             p6.Controls.Add(new Label { Text = "置顶", Left = 14, Top = 80, AutoSize = true });
             txtHkFront = new HotkeyBox { Left = 52, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkFront);
-            p6.Controls.Add(new Label { Text = "隐藏", Left = 162, Top = 80, AutoSize = true });
+            p6.Controls.Add(new Label { Text = "前台", Left = 162, Top = 80, AutoSize = true });
             txtHkHide = new HotkeyBox { Left = 200, Top = 76, Width = 96 };
             p6.Controls.Add(txtHkHide);
 
@@ -3012,7 +3012,7 @@ namespace ScandTool
             txtHkDisable.Revert = () => Hk("HK_Disable", "Alt+F1");
             txtHkHide.Revert = () => Hk("HK_Hide", "ScreenLock");
             p6.Controls.Add(btnHkApply);
-            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n隐藏=取消置顶并最小化（老板键），再按一次恢复\r\n\r\n改键位：点进输入框，直接按下要用的组合键（如 Ctrl+F1）即自动填入；\r\nEsc 恢复原值；右键可切「手动输入」自己敲键名。\r\n写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
+            tipHint.SetToolTip(p6, "全局热键：\r\n扫描=开始扫描  卷号=呼出并删卷号末位  置顶=呼出并置顶\r\n前台=把控制台调到最前面（不改变置顶）\r\n\r\n改键位：点进输入框，直接按下要用的组合键（如 Ctrl+F1）即自动填入；\r\nEsc 恢复原值；右键可切「手动输入」自己敲键名。\r\n写法：PgDn / Pause / Ctrl+F1 / ScreenLock");
             pnlAdv.Controls.Add(p6);
             Controls.Add(pnlAdv);
 
@@ -3440,7 +3440,6 @@ namespace ScandTool
         {
             string s = cfg.Get("Scanner", "");
             Text = string.IsNullOrEmpty(s) ? "扫描控制台" : "扫描控制台   ——" + s;   // 扫描仪名显示在标题栏
-            try { trayTip.Text = Text; } catch { }
         }
 
         // 「扫描仪…」按钮：弹窗选择
@@ -4618,7 +4617,7 @@ namespace ScandTool
                 case HK_FRONT: return "置顶";
                 case HK_ENABLE: return "启用热键";
                 case HK_DISABLE: return "禁用热键";
-                case HK_HIDE: return "隐藏窗口";
+                case HK_HIDE: return "前台";
                 default: return "id=" + id;
             }
         }
@@ -4724,7 +4723,7 @@ namespace ScandTool
         }
         // ---- 录入键位期间临时释放全局热键 ----
         // 不释放的话，已经在用的键（PgDn / PgUp / Pause / Ctrl+F1 …）按下时会被系统直接送给本窗口处理，
-        // 既录不进输入框，还会顺手触发一次扫描/隐藏窗口。
+        // 既录不进输入框，还会顺手触发一次扫描/前台窗口。
         int hkEditCount;
 
         void HotkeyCaptureBegin()
@@ -4756,7 +4755,7 @@ namespace ScandTool
         {
             RegHot(HK_ENABLE, Hk("HK_Enable", "Ctrl+F1"));
             RegHot(HK_DISABLE, Hk("HK_Disable", "Alt+F1"));
-            RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"));     // 老板键常驻：不受「启用全局热键」勾选影响
+            RegHot(HK_HIDE, Hk("HK_Hide", "ScreenLock"));     // 前台键常驻：不受「启用全局热键」勾选影响
             UpdateHotkeyUi();
             ApplyArm(cfg.Get("HK_Armed", "0") == "1", false);
             UpdateHotkeyConflictVisual();                    // 启动自检：注册失败的键位标红
@@ -4820,44 +4819,11 @@ namespace ScandTool
             AddLog(TopMost ? "控制台已置顶" : "已取消置顶");
         }
 
-        // ---- 老板键：隐藏 / 恢复 ----
-        NotifyIcon trayTip;
-        bool hiddenByBoss;
-
-        void ToggleHide()
+        // 原「隐藏」键改成「前台」：把控制台从最小化/后台调到最前面（不改变置顶状态）
+        void HotkeyShowFront()
         {
-            try
-            {
-                if (hiddenByBoss || WindowState == FormWindowState.Minimized)
-                {
-                    // 恢复：取消最小化、抬到前面
-                    hiddenByBoss = false;
-                    ShowUpFront();
-                    AddLog("窗口已恢复显示");
-                    return;
-                }
-
-                TopMost = false;
-                hiddenByBoss = true;
-                WindowState = FormWindowState.Minimized;
-                string combo = Hk("HK_Hide", "ScreenLock");
-                AddLog("窗口已隐藏，按 " + combo + " 恢复");
-
-                // 系统通知（气泡）：右下角弹一条，几秒后自动消失
-                if (trayTip == null)
-                {
-                    trayTip = new NotifyIcon();
-                    try { trayTip.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
-                    catch { trayTip.Icon = SystemIcons.Application; }
-                    trayTip.Text = "扫描控制台";
-                    trayTip.Visible = true;
-                }
-                trayTip.BalloonTipTitle = "扫描控制台";
-                trayTip.BalloonTipText = "窗口已隐藏，按 " + combo + " 恢复";
-                trayTip.BalloonTipIcon = ToolTipIcon.Info;
-                trayTip.ShowBalloonTip(4000);
-            }
-            catch (Exception ex) { Log.W("[boss] 隐藏失败：" + ex.Message); }
+            ShowUpFront();
+            AddLog("控制台已激活到前台");
         }
 
         bool ToggleByKey(Keys keyData)
@@ -4918,7 +4884,7 @@ namespace ScandTool
                         break;
                     case HK_VOLUME: if (hkArmed) HotkeyVolume(); break;
                     case HK_FRONT: if (hkArmed) HotkeyFront(); break;
-                    case HK_HIDE: ToggleHide(); break;
+                    case HK_HIDE: HotkeyShowFront(); break;
                 }
                 return;
             }
@@ -5071,7 +5037,7 @@ namespace ScandTool
                 new KeyValuePair<string,string>("置顶", sFront),
                 new KeyValuePair<string,string>("启用热键", sEn),
                 new KeyValuePair<string,string>("禁用热键", sDis),
-                new KeyValuePair<string,string>("隐藏窗口", sHide)
+                new KeyValuePair<string,string>("前台", sHide)
             };
             foreach (var it in items)
             {
@@ -5114,8 +5080,8 @@ namespace ScandTool
             if (!RegHot(HK_SCAN, sScan, true)) fails.Add("开始扫描 " + sScan);
             if (!RegHot(HK_VOLUME, sVol, true)) fails.Add("改卷号 " + sVol);
             if (!RegHot(HK_FRONT, sFront, true)) fails.Add("置顶 " + sFront);
-            if (!RegHot(HK_HIDE, sHide, true)) fails.Add("隐藏窗口 " + sHide);
-            // 未启用时把这三个临时注销（探测用）；隐藏键常驻，不注销
+            if (!RegHot(HK_HIDE, sHide, true)) fails.Add("前台 " + sHide);
+            // 未启用时把这三个临时注销（探测用）；前台键常驻，不注销
             if (!hkArmed) { UnregHot(HK_SCAN); UnregHot(HK_VOLUME); UnregHot(HK_FRONT); }
             if (fails.Count > 0)
             {
@@ -5138,7 +5104,7 @@ namespace ScandTool
             cfg.Set("HK_Scan", sScan); cfg.Set("HK_Volume", sVol); cfg.Set("HK_Front", sFront); cfg.Set("HK_Hide", sHide);
             SaveCfg(); UpdateHotkeyUi(); UpdateHotkeyConflictVisual();
             Log.W("[hotkey] 键位已更新：" + sScan + "/" + sVol + "/" + sFront + "/" + sEn + "/" + sDis + "/" + sHide);
-            AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sHide + " 隐藏 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
+            AddLog("热键键位已更新：" + sScan + " 扫描 ｜ " + sVol + " 卷号 ｜ " + sFront + " 置顶 ｜ " + sHide + " 前台 ｜ " + sEn + " 启用 ｜ " + sDis + " 禁用");
         }
 
         // 续扫提示自动完成：把界面开关同步到监听线程
